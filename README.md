@@ -24,7 +24,7 @@
 9. Follow the TODO comments in the source code and implement your plugin
 
 In case of questions please feel free to ask the SE plugin developer community on the
-[Pulsar](https://discord.gg/z8ZczP2YZY) Discord server in their relevant text channels. 
+[Pulsar](https://discord.gg/z8ZczP2YZY) Discord server in their relevant text channels.
 They also have dedicated channels for plugin ideas, should you look for a new one.
 
 _Good luck!_
@@ -150,6 +150,15 @@ In case of problems read about the [Krafs Publicizer](https://github.com/krafs/P
 
 Please consider using [CometWorks/skills](https://github.com/CometWorks/skills) for better outcomes.
 
+## Modelo de IA
+
+El modelo Qwen2.5-1.5B ONNX no se incluye en el repositorio por su tamaño.
+Descargalo con:
+
+```bash
+./download_models.sh
+```
+
 ### Troubleshooting
 
 - If the IDE looks confused, then restarting it and the debugged game usually works.
@@ -175,3 +184,11 @@ Please consider using [CometWorks/skills](https://github.com/CometWorks/skills) 
 - If you ever abandon the project, then make it clear on its GitHub page.
 - Abandoned projects should be made hidden on PluginHub.
 - Keep the code available on GitHub, so it can be forked and continued by others.
+
+### Notas
+
+- **`curl -C -`** permite reanudar descargas interrumpidas (útil con el archivo de 937 MB).
+- **`--retry 3`** reintenta si falla la red.
+- **Idempotencia:** si ya tenés los archivos y coinciden con el checksum, no los vuelve a bajar.
+- **`sha256sum -c`** verifica todos los archivos al final; si alguno falla, el script termina con error.
+- Si cambiás el tag o el repo, actualizá `REPO` y `TAG` en el script.
