@@ -14,7 +14,6 @@ public void Main(string argument, UpdateType updateSource)
     _last = data;
     Me.CustomData = "";
 
-    // Un lote puede traer varios comandos separados por ';'
     var commands = data.Split(';');
     foreach (var cmd in commands)
     {
@@ -51,12 +50,35 @@ private IMyTerminalBlock FindBlock(string name)
 
     var all = new List<IMyTerminalBlock>();
     GridTerminalSystem.GetBlocksOfType<IMyTerminalBlock>(all, null);
+
+    foreach (var b in all)
+    {
+        string cn = b.CustomName;
+        if (cn != null && cn.Equals(name, StringComparison.OrdinalIgnoreCase))
+            return b;
+    }
+
     foreach (var b in all)
     {
         string sub = b.BlockDefinition.SubtypeName;
         if (sub != null && sub.Equals(name, StringComparison.OrdinalIgnoreCase))
             return b;
     }
+
+    foreach (var b in all)
+    {
+        string cn = b.CustomName;
+        if (cn != null && cn.IndexOf(name, StringComparison.OrdinalIgnoreCase) >= 0)
+            return b;
+    }
+
+    foreach (var b in all)
+    {
+        string sub = b.BlockDefinition.SubtypeName;
+        if (sub != null && sub.IndexOf(name, StringComparison.OrdinalIgnoreCase) >= 0)
+            return b;
+    }
+
     return null;
 }
 
@@ -222,11 +244,55 @@ private void HandleSetProperty(string[] p)
     var block = FindBlock(blockName);
     if (block == null) { Echo("SET_PROP: bloque no encontrado: " + blockName); return; }
 
+    var terminal = block as IMyTerminalBlock;
+    if (terminal != null)
+    {
+        if (propId == "ShowOnHUD")
+        {
+            terminal.ShowOnHUD = (value == "true");
+            Echo($"SET_PROP {blockName}.ShowOnHUD = {terminal.ShowOnHUD}");
+            return;
+        }
+        if (propId == "ShowInTerminal")
+        {
+            terminal.ShowInTerminal = (value == "true");
+            Echo($"SET_PROP {blockName}.ShowInTerminal = {terminal.ShowInTerminal}");
+            return;
+        }
+        if (propId == "ShowInInventory")
+        {
+            terminal.ShowInInventory = (value == "true");
+            Echo($"SET_PROP {blockName}.ShowInInventory = {terminal.ShowInInventory}");
+            return;
+        }
+        if (propId == "ShowInToolbarConfig")
+        {
+            terminal.ShowInToolbarConfig = (value == "true");
+            Echo($"SET_PROP {blockName}.ShowInToolbarConfig = {terminal.ShowInToolbarConfig}");
+            return;
+        }
+        if (propId == "Name" || propId == "CustomName")
+        {
+            terminal.CustomName = value;
+            Echo($"SET_PROP {blockName}.CustomName = {value}");
+            return;
+        }
+    }
+
     var light = block as IMyLightingBlock;
     if (light != null)
     {
         if (propId == "Intensity") { float v; float.TryParse(value, out v); light.Intensity = v; Echo($"SET_PROP {blockName}.Intensity = {v}"); return; }
-        if (propId == "Color") { var parts = value.Split(','); if (parts.Length == 3) { light.Color = new Color(float.Parse(parts[0]), float.Parse(parts[1]), float.Parse(parts[2])); Echo($"SET_PROP {blockName}.Color = {value}"); return; } }
+        if (propId == "Color")
+        {
+            var parts = value.Split(',');
+            if (parts.Length == 3)
+            {
+                light.Color = new Color(float.Parse(parts[0]), float.Parse(parts[1]), float.Parse(parts[2]));
+                Echo($"SET_PROP {blockName}.Color = {value}");
+                return;
+            }
+        }
         if (propId == "Falloff") { float v; float.TryParse(value, out v); light.Falloff = v; Echo($"SET_PROP {blockName}.Falloff = {v}"); return; }
         if (propId == "Radius") { float v; float.TryParse(value, out v); light.Radius = v; Echo($"SET_PROP {blockName}.Radius = {v}"); return; }
         if (propId == "BlinkIntervalSeconds") { float v; float.TryParse(value, out v); light.BlinkIntervalSeconds = v; Echo($"SET_PROP {blockName}.BlinkIntervalSeconds = {v}"); return; }
@@ -234,11 +300,10 @@ private void HandleSetProperty(string[] p)
         if (propId == "BlinkOffset") { float v; float.TryParse(value, out v); light.BlinkOffset = v; Echo($"SET_PROP {blockName}.BlinkOffset = {v}"); return; }
     }
 
-    // Propulsor
     var thrust = block as IMyThrust;
     if (thrust != null)
     {
-        if (propId == "ThrustOverridePercentage" || propId == "ThrustOverride" || propId == "thrust")
+        if (propId == "ThrustOverridePercentage" || propId == "ThrustOverride")
         {
             float v; float.TryParse(value, out v);
             thrust.ThrustOverridePercentage = v;
@@ -247,7 +312,6 @@ private void HandleSetProperty(string[] p)
         }
     }
 
-    // Batería
     var battery = block as IMyBatteryBlock;
     if (battery != null)
     {
@@ -261,13 +325,12 @@ private void HandleSetProperty(string[] p)
         }
     }
 
-    // Fallback: ITerminalProperty genérico
     var props = new List<ITerminalProperty>();
     block.GetProperties(props, null);
     ITerminalProperty target = null;
     foreach (var pr in props)
         if (pr.Id == propId) { target = pr; break; }
-    if (target == null) { Echo("SET_PROP: propiedad no encontrada: " + propId); return; }
+    if (target == null) { Echo("SET_PROP: propiedad no encontrada: " + propId + " en " + blockName); return; }
 
     try
     {
@@ -287,6 +350,19 @@ private void HandleSetProperty(string[] p)
                 target.AsColor().SetValue(block, c);
             }
         }
+        else if (target.TypeName == "Int64" || target.TypeName == "Enum")
+        {
+            long v; long.TryParse(value, out v);
+            var intProp = target as ITerminalProperty<long>;
+            if (intProp != null) intProp.SetValue(block, v);
+            else { Echo("SET_PROP: no se pudo convertir a Int64"); return; }
+        }
+        else if (target.TypeName == "String")
+        {
+            var strProp = target as ITerminalProperty<string>;
+            if (strProp != null) strProp.SetValue(block, value);
+            else { Echo("SET_PROP: no se pudo convertir a String"); return; }
+        }
         else { Echo("SET_PROP: tipo no soportado: " + target.TypeName); return; }
         Echo($"SET_PROP {blockName}.{propId} = {value}");
     }
@@ -302,6 +378,23 @@ private void HandleGetProperty(string[] p)
     var block = FindBlock(blockName);
     if (block == null) { Echo("GET_PROP: bloque no encontrado: " + blockName); return; }
 
+    var battery = block as IMyBatteryBlock;
+    if (battery != null && (propId == "CurrentStoredPower" || propId == "charge" || propId == "energy"))
+    {
+        string v = battery.CurrentStoredPower.ToString();
+        Me.CustomData = $"STATE|GET|{blockName}|CurrentStoredPower|{v}";
+        Echo($"GET_PROP {blockName}.CurrentStoredPower = {v}");
+        return;
+    }
+
+    if (battery != null && (propId == "MaxStoredPower" || propId == "maxpower" || propId == "capacidad"))
+    {
+        string v = battery.MaxStoredPower.ToString();
+        Me.CustomData = $"STATE|GET|{blockName}|MaxStoredPower|{v}";
+        Echo($"GET_PROP {blockName}.MaxStoredPower = {v}");
+        return;
+    }
+
     var props = new List<ITerminalProperty>();
     block.GetProperties(props, null);
 
@@ -312,6 +405,7 @@ private void HandleGetProperty(string[] p)
     if (target == null) { Echo("GET_PROP: propiedad no encontrada: " + propId); return; }
 
     string valueStr = "";
+
     try
     {
         if (target.TypeName == "Boolean")
@@ -322,6 +416,18 @@ private void HandleGetProperty(string[] p)
         {
             var c = target.AsColor().GetValue(block);
             valueStr = $"{c.R},{c.G},{c.B}";
+        }
+        else if (target.TypeName == "Int64" || target.TypeName == "Enum")
+        {
+            var intProp = target as ITerminalProperty<long>;
+            if (intProp != null) valueStr = intProp.GetValue(block).ToString();
+            else { Echo("GET_PROP: no se pudo leer Int64"); return; }
+        }
+        else if (target.TypeName == "String")
+        {
+            var strProp = target as ITerminalProperty<string>;
+            if (strProp != null) valueStr = strProp.GetValue(block);
+            else { Echo("GET_PROP: no se pudo leer String"); return; }
         }
         else { Echo("GET_PROP: tipo no soportado: " + target.TypeName); return; }
     }
