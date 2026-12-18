@@ -366,3 +366,17 @@ MigrationBackup/
 
 # Plugin specific
 *.il
+
+# Entornos virtuales Python
+.venv-hf/
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Modelos de IA
+models/
+*.gguf
+*.safetensors
+*.onnx
+*.onnx.data

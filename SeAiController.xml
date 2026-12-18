@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<PluginData
+  xmlns:xsd="http://www.w3.org/2001/XMLSchema"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xsi:type="GitHubPlugin">
+
+  <Id>00000000-0000-0000-0000-000000000000</Id>
+  <RepoId>eduardo/SeAiController</RepoId>
+  <FriendlyName>SeAiController</FriendlyName>
+  <Author>Eduardo</Author>
+  <Tooltip>Controlador de naves con IA ONNX para Space Engineers</Tooltip>
+  <Description>Controlador de naves con IA ONNX (Qwen2.5-0.5B) para Space Engineers.</Description>
+
+  <SourceDirectories>
+    <Directory>ClientPlugin</Directory>
+  </SourceDirectories>
+
+  <NuGetReferences>
+    <PackageReference Include="Microsoft.ML.OnnxRuntimeGenAI" Version="0.20.0" />
+    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.32.0" />
+  </NuGetReferences>
+
+</PluginData>
