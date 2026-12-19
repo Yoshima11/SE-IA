@@ -3,7 +3,6 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Threading.Tasks;
-using Microsoft.ML.OnnxRuntimeGenAI;
 using Sandbox.Game;
 using Sandbox.Game.Entities;
 using Sandbox.Game.World;
@@ -19,33 +18,24 @@ namespace ClientPlugin
     public partial class Plugin : IPlugin
     {
         public const string Name = "SeAiController";
-
-        private Model _model;
-        private Tokenizer _tokenizer;
         private bool _ready;
-
         private const string ModelPath = "/home/eduardo/Programas/SE-IA/models/qwen2.5-1.5b";
-        private const string DebugLog  = "/home/eduardo/Programas/SE-IA/seai_debug.log";
-        private const string PbName    = "[AI_CTRL]";
+        private const string DebugLog = "/home/eduardo/Programas/SE-IA/seai_debug.log";
+        private const string PbName = "[AI_CTRL]";
         private const float SuitAntennaRange = 200f;
-        private const int MaxBlocksInContext = 10;
+        private const int MaxBlocksInContext = 30;
         private const int MaxBatchSize = 20;
 
-        private class Order
-        {
-            public string Text;
-            public string TargetGrid;
-        }
-
+        private class Order { public string Text; public string TargetGrid; }
         private readonly ConcurrentQueue<Order> _inputQueue = new();
-        private readonly ConcurrentQueue<(string json, string targetGrid)> _outputQueue = new();
+        private readonly ConcurrentQueue<(string text, string targetGrid)> _outputQueue = new();
+        private readonly ConcurrentQueue<(string planJson, string orderText, string targetGrid)> _planQueue = new();
+
         private bool _inferenceBusy;
         private bool _chatSubscribed;
         private bool _dumped;
-
         private Sandbox.ModAPI.Ingame.IMyProgrammableBlock _lastPb;
-        private string _lastSentPayload;
-        private string _lastSentGrid;
+        private string _lastSentPayload, _lastSentGrid;
         private readonly Dictionary<string, string> _stateCache = new();
 
         public Plugin() { Dbg("Constructor ejecutado"); }
@@ -55,14 +45,12 @@ namespace ClientPlugin
             Dbg("Init ejecutado");
             try
             {
-                Dbg("Cargando modelo ONNX...");
-                _model = new Model(ModelPath);
-                _tokenizer = new Tokenizer(_model);
-                Dbg("Modelo y tokenizer cargados.");
+                Dbg("Cargando modelo ONNX (modo manual con ONNX Runtime puro)...");
+                LoadModelManual();
                 _ready = true;
+                Dbg("Modelo y tokenizador cargados.");
             }
             catch (Exception ex) { Dbg("ERROR Init: " + ex); }
-
             TrySubscribeChat();
         }
 
@@ -82,14 +70,10 @@ namespace ClientPlugin
         private void OnMessageEntered(string messageText, ref bool sendToOthers)
         {
             if (string.IsNullOrEmpty(messageText)) return;
-
             string order = null;
-            if (messageText.StartsWith("ai ", StringComparison.OrdinalIgnoreCase))
-                order = messageText.Substring(3);
-            else if (messageText.StartsWith("ia ", StringComparison.OrdinalIgnoreCase))
-                order = messageText.Substring(3);
+            if (messageText.StartsWith("ai ", StringComparison.OrdinalIgnoreCase)) order = messageText.Substring(3);
+            else if (messageText.StartsWith("ia ", StringComparison.OrdinalIgnoreCase)) order = messageText.Substring(3);
             else return;
-
             sendToOthers = false;
             order = order.Trim();
             if (order.Length == 0) return;
@@ -98,14 +82,9 @@ namespace ClientPlugin
             if (order.StartsWith("@"))
             {
                 int space = order.IndexOf(' ');
-                if (space > 1)
-                {
-                    targetGrid = order.Substring(1, space - 1).Trim();
-                    order = order.Substring(space + 1).Trim();
-                }
+                if (space > 1) { targetGrid = order.Substring(1, space - 1).Trim(); order = order.Substring(space + 1).Trim(); }
             }
             if (order.Length == 0) return;
-
             _inputQueue.Enqueue(new Order { Text = order, TargetGrid = targetGrid });
             Dbg($"Orden: \"{order}\" @{(targetGrid ?? "(auto)")}");
         }
@@ -117,93 +96,64 @@ namespace ClientPlugin
             if (MyAPIGateway.Input == null) return;
             if (MyAPIGateway.Session.Player == null) return;
 
-            if (!_dumped)
-            {
-                _dumped = true;
-                DumpGridsAndPbs();
-            }
-
+            if (!_dumped) { _dumped = true; DumpGridsAndPbs(); }
             TrySubscribeChat();
 
             try
             {
                 PollStateFromLastPb();
 
-                if (_inputQueue.TryDequeue(out var ord))
+                if (_inputQueue.TryDequeue(out var ord) && !_inferenceBusy)
                 {
-                    if (!_inferenceBusy)
+                    _inferenceBusy = true;
+                    var text = ord.Text;
+                    var targetGrid = ord.TargetGrid;
+                    var (pb, grid) = FindTarget(targetGrid);
+                    string blocksList = grid != null ? BuildBlocksList(grid, text) : "";
+                    string gridName = grid?.DisplayName;
+
+                    Task.Run(() =>
                     {
-                        _inferenceBusy = true;
-                        var text = ord.Text;
-                        var targetGrid = ord.TargetGrid;
-
-                        var (pb, grid) = FindTarget(targetGrid);
-                        string gridContext = grid != null ? BuildFilteredContext(grid, text) : "";
-                        string resolvedGridName = grid?.DisplayName;
-
-                        Task.Run(() =>
+                        try
                         {
-                            try
-                            {
-                                var json = GenerateResponse(text, gridContext);
-                                Dbg("Inferencia terminada: " + json);
-                                _outputQueue.Enqueue((json, resolvedGridName));
-                            }
-                            catch (Exception ex) { Dbg("ERROR task: " + ex); }
-                            finally { _inferenceBusy = false; }
-                        });
+                            // Una sola inferencia: el Planner decide acciones, consultas o NONE
+                            string planJson = PlanActions(text, blocksList);
+                            Dbg($"[planner] {planJson}");
+                            _planQueue.Enqueue((planJson, text, gridName));
+                        }
+                        catch (Exception ex) { Dbg("ERROR task: " + ex); }
+                        finally { _inferenceBusy = false; }
+                    });
+                }
+
+                // Ejecutar los planes en el hilo principal del juego (thread-safe)
+                while (_planQueue.TryDequeue(out var plan))
+                {
+                    var (_, grid) = FindTarget(plan.targetGrid);
+                    if (grid == null)
+                    {
+                        ShowChat("No encontré ninguna grilla activa en rango, capitán.");
+                        continue;
                     }
-                    else _inputQueue.Enqueue(ord);
+
+                    var immediateResults = ExecutePlan(plan.planJson, grid, out bool sentToPb);
+                    if (!sentToPb && immediateResults.Count > 0)
+                    {
+                        // Si solo fueron consultas locales (QUERY, LIST_BLOCKS, NONE) o errores previos, responder ya
+                        FormatAndShowResponse(immediateResults);
+                    }
                 }
 
                 while (_outputQueue.TryDequeue(out var result))
                 {
-                    Dbg("JSON: " + result.json);
-                    SendToPb(result.json, result.targetGrid);
+                    if (!string.IsNullOrEmpty(result.text)) ShowChat(result.text);
                 }
             }
-            catch (Exception ex)
-            {
-                Dbg("ERROR Update: " + ex.GetType().Name + ": " + ex.Message);
-            }
+            catch (Exception ex) { Dbg("ERROR Update: " + ex.GetType().Name + ": " + ex.Message); }
         }
 
         private static string BuildChatMl(string system, string user) =>
-            $"<|im_start|>system\n{system}<|im_end|>\n" +
-            $"<|im_start|>user\n{user}<|im_end|>\n" +
-            $"<|im_start|>assistant\n";
-
-        public string GenerateResponse(string userPrompt, string gridContext)
-        {
-            if (_model == null || _tokenizer == null) return "Error: Modelo no cargado.";
-            try
-            {
-                var fullUser = string.IsNullOrEmpty(gridContext)
-                    ? userPrompt
-                    : $"{gridContext}\nUser: {userPrompt}";
-
-                Dbg("CONTEXTO:\n" + fullUser);
-
-                var prompt = BuildChatMl(SystemPrompt, fullUser);
-                using var sequences = _tokenizer.Encode(prompt);
-                int promptLen = sequences[0].Length;
-
-                using var gp = new GeneratorParams(_model);
-                gp.SetSearchOption("max_length", promptLen + 256);
-                gp.SetSearchOption("do_sample", false);
-
-                using var gen = new Generator(_model, gp);
-                gen.AppendTokenSequences(sequences);
-                while (!gen.IsDone()) gen.GenerateNextToken();
-
-                var full = gen.GetSequence(0);
-                var responseTokens = full[promptLen..];
-                var text = _tokenizer.Decode(responseTokens.ToArray())
-                    .Replace("<|im_end|>", "").Replace("<|endoftext|>", "").Trim();
-                return text;
-            }
-            catch (Exception ex) { Dbg("ERROR inferencia: " + ex); return "Error: " + ex.Message; }
-        }
+            $"<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n";
 
         private void DumpGridsAndPbs()
         {
@@ -232,13 +182,8 @@ namespace ClientPlugin
 
         public void Dispose()
         {
-            if (_chatSubscribed)
-            {
-                try { MyAPIGateway.Utilities.MessageEntered -= OnMessageEntered; } catch { }
-                _chatSubscribed = false;
-            }
-            _tokenizer?.Dispose();
-            _model?.Dispose();
+            if (_chatSubscribed) { try { MyAPIGateway.Utilities.MessageEntered -= OnMessageEntered; } catch { } _chatSubscribed = false; }
+            DisposeInference();
             Dbg("Plugin desechado");
         }
     }

@@ -1,182 +1,360 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text;
 using Sandbox.Game.Entities;
 using Sandbox.ModAPI.Ingame;
+using SpaceEngineers.Game.ModAPI.Ingame;
 
 namespace ClientPlugin
 {
     public partial class Plugin
     {
-        private string BuildFilteredContext(MyCubeGrid grid, string userOrder)
+        private const int MaxRelevantBlocks = 14;
+
+        // Mapeo rápido español -> términos técnicos de bloques en SE
+        private static readonly Dictionary<string, string[]> KeywordSynonyms = new()
+        {
+            ["solar"] = new[] { "solar" },
+            ["solares"] = new[] { "solar" },
+            ["panel"] = new[] { "solar", "lcd", "textpanel" },
+            ["paneles"] = new[] { "solar", "lcd", "textpanel" },
+            ["turbina"] = new[] { "wind", "turbine" },
+            ["turbinas"] = new[] { "wind", "turbine" },
+            ["eolica"] = new[] { "wind", "turbine" },
+            ["eolicas"] = new[] { "wind", "turbine" },
+            ["viento"] = new[] { "wind", "turbine" },
+            ["uranio"] = new[] { "reactor" },
+            ["consumo"] = new[] { "battery", "reactor", "solar", "wind", "hydrogenengine" },
+            ["potencia"] = new[] { "battery", "reactor", "solar", "wind", "hydrogenengine" },
+            ["recarga"] = new[] { "battery" },
+            ["descarga"] = new[] { "battery" },
+            ["gas"] = new[] { "tank", "hydrogen", "oxygen", "generator", "vent" },
+            ["gases"] = new[] { "tank", "hydrogen", "oxygen", "generator", "vent" },
+            ["h2"] = new[] { "hydrogen", "tank", "engine", "generator" },
+            ["o2"] = new[] { "oxygen", "tank", "generator", "vent" },
+            ["hielo"] = new[] { "generator", "oxygen", "hydrogen" },
+            ["generador"] = new[] { "generator", "hydrogenengine", "reactor" },
+            ["ventilacion"] = new[] { "vent" },
+            ["presurizacion"] = new[] { "vent" },
+            ["aire"] = new[] { "vent", "oxygen" },
+            ["produccion"] = new[] { "refinery", "assembler", "generator" },
+            ["refinerias"] = new[] { "refinery" },
+            ["ensambladores"] = new[] { "assembler" },
+            ["cola"] = new[] { "assembler", "refinery" },
+            ["lingotes"] = new[] { "refinery" },
+            ["mineral"] = new[] { "refinery" },
+            ["componentes"] = new[] { "assembler" },
+            ["contenedor"] = new[] { "cargo", "container" },
+            ["contenedores"] = new[] { "cargo", "container" },
+            ["carga"] = new[] { "cargo", "container", "inventory" },
+            ["inventario"] = new[] { "cargo", "container" },
+            ["luz"] = new[] { "light", "spotlight", "reflector", "interior" },
+            ["luces"] = new[] { "light", "spotlight", "reflector", "interior" },
+            ["foco"] = new[] { "spotlight", "reflector", "light" },
+            ["focos"] = new[] { "spotlight", "reflector", "light" },
+            ["bateria"] = new[] { "battery" },
+            ["baterias"] = new[] { "battery" },
+            ["energia"] = new[] { "battery", "reactor", "solar", "hydrogenengine" },
+            ["reactor"] = new[] { "reactor" },
+            ["propulsor"] = new[] { "thrust" },
+            ["propulsores"] = new[] { "thrust" },
+            ["motor"] = new[] { "thrust", "hydrogenengine", "motor", "rotor" },
+            ["motores"] = new[] { "thrust", "hydrogenengine" },
+            ["giroscopio"] = new[] { "gyro" },
+            ["giroscopios"] = new[] { "gyro" },
+            ["puerta"] = new[] { "door", "airtight", "hangar", "gate" },
+            ["puertas"] = new[] { "door", "airtight", "hangar", "gate" },
+            ["compuerta"] = new[] { "door", "airtight", "hangar" },
+            ["conector"] = new[] { "connector" },
+            ["conectores"] = new[] { "connector" },
+            ["piston"] = new[] { "piston" },
+            ["pistones"] = new[] { "piston" },
+            ["rotor"] = new[] { "rotor", "motor", "stator" },
+            ["bisagra"] = new[] { "hinge" },
+            ["torreta"] = new[] { "turret", "gatling", "missile", "rocket", "autocannon", "artillery" },
+            ["torretas"] = new[] { "turret", "gatling", "missile", "rocket", "autocannon", "artillery" },
+            ["arma"] = new[] { "turret", "gatling", "missile", "rocket", "railgun", "cannon" },
+            ["armas"] = new[] { "turret", "gatling", "missile", "rocket", "railgun", "cannon" },
+            ["tren"] = new[] { "landing", "gear", "magplate" },
+            ["aterrizaje"] = new[] { "landing", "gear", "magplate" },
+            ["tanque"] = new[] { "tank", "hydrogen", "oxygen" },
+            ["hidrogeno"] = new[] { "hydrogen", "tank", "engine", "generator" },
+            ["oxigeno"] = new[] { "oxygen", "tank", "generator", "vent" },
+            ["refineria"] = new[] { "refinery" },
+            ["ensamblador"] = new[] { "assembler" },
+            ["antena"] = new[] { "antenna", "beacon" },
+            ["baliza"] = new[] { "beacon" },
+            ["temporizador"] = new[] { "timer" },
+            ["timer"] = new[] { "timer" },
+            ["pantalla"] = new[] { "lcd", "panel", "textpanel" },
+            ["lcd"] = new[] { "lcd", "panel", "textpanel" },
+            ["taladro"] = new[] { "drill" },
+            ["taladros"] = new[] { "drill" },
+            ["soldador"] = new[] { "welder" },
+            ["amoladora"] = new[] { "grinder" },
+        };
+
+        private string BuildBlocksList(MyCubeGrid grid, string order = "")
         {
             if (grid == null) return "";
-            var lower = (userOrder ?? "").ToLowerInvariant();
 
-            var filters = new List<string>();
-            if (FuzzyContains(lower, "luz") || FuzzyContains(lower, "luces") || FuzzyContains(lower, "foco") ||
-                FuzzyContains(lower, "light") || FuzzyContains(lower, "spotlight"))
-            { filters.Add("Light"); }
-            if (FuzzyContains(lower, "temporizador") || FuzzyContains(lower, "timer")) filters.Add("Timer");
-            if (FuzzyContains(lower, "conector") || FuzzyContains(lower, "connect")) filters.Add("Connector");
-            if (FuzzyContains(lower, "propulsor") || FuzzyContains(lower, "thruster")) filters.Add("Thrust");
-            if (FuzzyContains(lower, "giro") || FuzzyContains(lower, "gyro")) filters.Add("Gyro");
-            if (FuzzyContains(lower, "bateria") || FuzzyContains(lower, "battery")) filters.Add("Battery");
-            if (FuzzyContains(lower, "puerta") || FuzzyContains(lower, "door")) filters.Add("Door");
-            if (FuzzyContains(lower, "piston")) filters.Add("Piston");
-            if (FuzzyContains(lower, "rotor")) filters.Add("Motor");
-            if (FuzzyContains(lower, "tren") || FuzzyContains(lower, "landing") || FuzzyContains(lower, "aterrizaje")) filters.Add("LandingGear");
-            if (FuzzyContains(lower, "torreta") || FuzzyContains(lower, "turret") || FuzzyContains(lower, "gatling"))
-            { filters.Add("Turret"); filters.Add("Gatling"); }
-            if (FuzzyContains(lower, "ensamblador") || FuzzyContains(lower, "assembler") || FuzzyContains(lower, "refiner"))
-                filters.Add("Production");
-            if (FuzzyContains(lower, "antena") || FuzzyContains(lower, "antenna")) filters.Add("Antenna");
-            if (FuzzyContains(lower, "reactor")) filters.Add("Reactor");
-            if (FuzzyContains(lower, "solar")) filters.Add("Solar");
-            if (FuzzyContains(lower, "cabina") || FuzzyContains(lower, "cockpit") ||
-                FuzzyContains(lower, "seat") || FuzzyContains(lower, "silla"))
-                filters.Add("Cockpit");
-            if (FuzzyContains(lower, "programable") || FuzzyContains(lower, "programmable"))
-                filters.Add("Programmable");
-
-            bool hasSpecificTypeFilter = filters.Count > 0;
-            if (!hasSpecificTypeFilter &&
-                (HasExactWord(lower, "todo") || HasExactWord(lower, "todos") ||
-                 HasExactWord(lower, "todas") || HasExactWord(lower, "all")))
-                filters.Add("ALL");
-
-            var nameWords = ExtractSignificantWords(lower);
-
-            if (filters.Count == 0 && nameWords.Count == 0) return "";
-
-            var sb = new StringBuilder();
-            sb.AppendLine($"Grid: '{grid.DisplayName}'");
-            sb.AppendLine("Blocks:");
-
-            int count = 0;
-            foreach (var b in grid.GetFatBlocks<MyCubeBlock>())
+            var searchTerms = ExtractSearchTerms(order);
+            var scored = new List<(int score, string line)>();
+            var groups = GetGridGroups(grid);
+            if (groups.Count > 0)
             {
-                var tb = b as Sandbox.ModAPI.Ingame.IMyTerminalBlock;
-                if (tb == null) continue;
-                if (IsProtectedPb(b)) continue;
+                bool mentionsGroup = RemoveAccents(order.ToLowerInvariant()).Contains("grupo");
+                var tmpBlocks = new List<Sandbox.ModAPI.Ingame.IMyTerminalBlock>();
 
-                bool match = false;
-                foreach (var f in filters)
-                    if (BlockMatchesFilter(b, f)) { match = true; break; }
-
-                if (!match)
+                foreach (var grp in groups)
                 {
-                    foreach (var w in nameWords)
+                    if (grp == null || string.IsNullOrEmpty(grp.Name)) continue;
+                    string grpLower = RemoveAccents(grp.Name.ToLowerInvariant());
+
+                    int score = 0;
+                    if (searchTerms.Count > 0)
                     {
-                        if ((tb.CustomName ?? "").IndexOf(w, StringComparison.OrdinalIgnoreCase) >= 0)
-                        { match = true; break; }
+                        foreach (var term in searchTerms)
+                        {
+                            if (grpLower == term) score += 15;
+                            else if (grpLower.Contains(term)) score += 10;
+                        }
+                        if (score > 0 && mentionsGroup)
+                            score += 8;
+                    }
+                    else
+                    {
+                        score = 3;
+                    }
+
+                    if (searchTerms.Count == 0 || score > 0)
+                    {
+                        tmpBlocks.Clear();
+                        grp.GetBlocks(tmpBlocks);
+                        scored.Add((score, $"- {grp.Name} [Group|{tmpBlocks.Count} blocks]"));
                     }
                 }
+            }
 
-                if (!match) continue;
-                if (count >= MaxBlocksInContext) break;
+            bool asksPower = searchTerms.Count == 0 || searchTerms.Contains("battery") || searchTerms.Contains("reactor") ||
+                             searchTerms.Contains("solar") || searchTerms.Contains("wind");
+            if (asksPower)
+            {
+                float totalOut = 0f, totalMax = 0f, totalIn = 0f;
+                foreach (var b in grid.GetFatBlocks<MyCubeBlock>())
+                {
+                    if (b is IMyBatteryBlock bat)
+                    {
+                        totalOut += bat.CurrentOutput;
+                        totalMax += bat.MaxOutput;
+                        totalIn += bat.CurrentInput;
+                    }
+                    else if (b is IMyPowerProducer prod)
+                    {
+                        totalOut += prod.CurrentOutput;
+                        totalMax += prod.MaxOutput;
+                    }
+                }
+                if (totalMax > 0f)
+                    scored.Add((20, $"- Red Eléctrica [PowerSummary|Output:{totalOut:0.00}/{totalMax:0.00}MW|BatteryChargeIn:{totalIn:0.00}MW]"));
+            }
+
+            foreach (var b in grid.GetFatBlocks<MyCubeBlock>())
+            {
+                var tb = b as IMyTerminalBlock;
+                if (tb == null || IsProtectedPb(b)) continue;
 
                 string subtype = "";
                 try { subtype = b.BlockDefinition.Id.SubtypeName ?? ""; } catch { }
+                string name = string.IsNullOrEmpty(tb.CustomName) ? subtype : tb.CustomName;
 
-                string displayName = string.IsNullOrEmpty(tb.CustomName) ? subtype : tb.CustomName;
-                sb.AppendLine($"- {displayName}");
-                count++;
+                string nameLower = RemoveAccents(name.ToLowerInvariant());
+                string subLower = subtype.ToLowerInvariant();
+
+                int score = 0;
+                if (searchTerms.Count > 0)
+                {
+                    foreach (var term in searchTerms)
+                    {
+                        if (nameLower == term) score += 10;
+                        else if (nameLower.Contains(term)) score += 6;
+                        if (subLower.Contains(term)) score += 4;
+                    }
+                }
+                else
+                {
+                    if (b is IMyBatteryBlock || b is IMyPowerProducer || b is IMyGasTank || b is IMyProductionBlock || b is IMyShipConnector || b is IMyDoor)
+                        score = 2;
+                }
+
+                if (searchTerms.Count > 0 && score == 0) continue;
+
+                string state = GetCompactBlockState(b, subtype);
+                scored.Add((score, $"- {name} [{state}]"));
             }
 
-            if (count == 0) return "";
+            if (scored.Count == 0)
+            {
+                foreach (var b in grid.GetFatBlocks<MyCubeBlock>())
+                {
+                    var tb = b as IMyTerminalBlock;
+                    if (tb == null || IsProtectedPb(b)) continue;
+                    string subtype = "";
+                    try { subtype = b.BlockDefinition.Id.SubtypeName ?? ""; } catch { }
+                    string name = string.IsNullOrEmpty(tb.CustomName) ? subtype : tb.CustomName;
+                    scored.Add((1, $"- {name} [{GetCompactBlockState(b, subtype)}]"));
+                    if (scored.Count >= 10) break;
+                }
+            }
+
+            var topLines = scored
+                .OrderByDescending(x => x.score)
+                .Take(MaxRelevantBlocks)
+                .Select(x => x.line);
+
+            var sb = new StringBuilder();
+            foreach (var line in topLines)
+                sb.AppendLine(line);
+
             return sb.ToString();
         }
 
-        private static bool BlockMatchesFilter(MyCubeBlock block, string filter)
+        private static List<IMyBlockGroup> GetGridGroups(MyCubeGrid grid)
         {
-            switch (filter)
-            {
-                case "Light":
-                    return block is Sandbox.ModAPI.Ingame.IMyLightingBlock
-                        || block is Sandbox.ModAPI.Ingame.IMyReflectorLight;
-                case "Thrust":
-                    return block is Sandbox.ModAPI.Ingame.IMyThrust;
-                case "Gyro":
-                    return block is Sandbox.ModAPI.Ingame.IMyGyro;
-                case "Battery":
-                    return block is Sandbox.ModAPI.Ingame.IMyBatteryBlock;
-                case "Door":
-                    return block is Sandbox.ModAPI.Ingame.IMyDoor;
-                case "Piston":
-                    return block is Sandbox.ModAPI.Ingame.IMyPistonBase;
-                case "Motor":
-                    return block is Sandbox.ModAPI.Ingame.IMyMotorStator;
-                case "LandingGear":
-                    return block is SpaceEngineers.Game.ModAPI.Ingame.IMyLandingGear;
-                case "Timer":
-                    return block is SpaceEngineers.Game.ModAPI.Ingame.IMyTimerBlock;
-                case "Connector":
-                    return block is Sandbox.ModAPI.Ingame.IMyShipConnector;
-                case "Production":
-                    return block is Sandbox.ModAPI.Ingame.IMyProductionBlock;
-                case "Antenna":
-                    return block is Sandbox.ModAPI.Ingame.IMyRadioAntenna;
-                case "Reactor":
-                    return block is Sandbox.ModAPI.Ingame.IMyReactor;
-                case "Solar":
-                    return block is SpaceEngineers.Game.ModAPI.Ingame.IMySolarPanel;
-                case "Cockpit":
-                    return block is Sandbox.ModAPI.Ingame.IMyShipController;
-                case "Programmable":
-                    return block is Sandbox.ModAPI.Ingame.IMyProgrammableBlock;
-                case "Turret":
-                case "Gatling":
-                    return block is Sandbox.ModAPI.Ingame.IMyLargeTurretBase
-                        || block is Sandbox.ModAPI.Ingame.IMySmallGatlingGun
-                        || block is Sandbox.ModAPI.Ingame.IMySmallMissileLauncher;
-                case "ALL":
-                    return block is Sandbox.ModAPI.Ingame.IMyFunctionalBlock;
-                default:
-                    string subtype = "";
-                    try { subtype = block.BlockDefinition.Id.SubtypeName ?? ""; } catch { }
-                    return subtype.IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0;
-            }
+            var groups = new List<IMyBlockGroup>();
+            if (grid == null || Sandbox.ModAPI.MyAPIGateway.TerminalActionsHelper == null) return groups;
+
+            var termSys = Sandbox.ModAPI.MyAPIGateway.TerminalActionsHelper.GetTerminalSystemForGrid(grid);
+            termSys?.GetBlockGroups(groups);
+            return groups;
         }
 
-        private static bool FuzzyContains(string text, string keyword)
+        private static HashSet<string> ExtractSearchTerms(string order)
         {
-            if (text.Contains(keyword)) return true;
-            if (keyword.Length <= 4) return false;
+            var terms = new HashSet<string>();
+            if (string.IsNullOrWhiteSpace(order)) return terms;
 
-            var words = text.Split(new[] { ' ', ',', '.', ';', ':', '!', '?', '(', ')', '[', ']' }, StringSplitOptions.RemoveEmptyEntries);
-            foreach (var w in words)
+            var cleaned = RemoveAccents(order.ToLowerInvariant());
+            var tokens = cleaned.Split(new[] { ' ', ',', '.', '?', '¿', '!', '¡', ':', ';', '"', '\'' }, StringSplitOptions.RemoveEmptyEntries);
+
+            foreach (var tok in tokens)
             {
-                int maxLen = Math.Max(w.Length, keyword.Length);
-                int minLen = Math.Min(w.Length, keyword.Length);
-                if (maxLen - minLen > 3) continue;
+                if (tok.Length < 3 || StopWords.Contains(tok)) continue;
+                terms.Add(tok);
 
-                int dist = Levenshtein(w, keyword);
-                if (keyword.Length >= 7 && dist <= 3) return true;
-                if (keyword.Length >= 5 && dist <= 2) return true;
+                if (KeywordSynonyms.TryGetValue(tok, out var syns))
+                {
+                    foreach (var s in syns) terms.Add(s);
+                }
             }
-            return false;
+            return terms;
         }
 
-        private static bool HasExactWord(string text, string word)
+        private static string GetCompactBlockState(MyCubeBlock b, string subtype)
         {
-            var words = text.Split(new[] { ' ', ',', '.', ';', ':', '!', '?', '(', ')', '[', ']' }, StringSplitOptions.RemoveEmptyEntries);
-            foreach (var w in words)
-                if (w.Equals(word, StringComparison.OrdinalIgnoreCase)) return true;
-            return false;
+            if (b is IMyBatteryBlock batt)
+            {
+                float pct = batt.MaxStoredPower > 0f ? (batt.CurrentStoredPower / batt.MaxStoredPower) * 100f : 0f;
+                return $"Battery|{pct:0}%|{batt.ChargeMode}";
+            }
+
+            if (b is IMyReactor reactor)
+            {
+                string state = reactor.Enabled ? "ON" : "OFF";
+                return $"Reactor|{state}|Out:{reactor.CurrentOutput:0.00}/{reactor.MaxOutput:0.00}MW";
+            }
+
+            if (b is IMySolarPanel solar)
+            {
+                return $"SolarPanel|Out:{solar.CurrentOutput * 1000f:0}/{solar.MaxOutput * 1000f:0}kW";
+            }
+
+            if (b is IMyPowerProducer powerProd && !(b is IMyBatteryBlock))
+            {
+                // Cubre turbinas eólicas (WindTurbine) y motores de hidrógeno (HydrogenEngine)
+                string kind = subtype.IndexOf("Wind", StringComparison.OrdinalIgnoreCase) >= 0 ? "WindTurbine"
+                            : subtype.IndexOf("Hydrogen", StringComparison.OrdinalIgnoreCase) >= 0 ? "H2Engine"
+                            : "Generator";
+                string state = (b is IMyFunctionalBlock fn && !fn.Enabled) ? "OFF" : "ON";
+                return $"{kind}|{state}|Out:{powerProd.CurrentOutput:0.00}/{powerProd.MaxOutput:0.00}MW";
+            }
+
+            if (b is IMyDoor door)
+                return $"Door|{door.Status}|{(door.Enabled ? "ON" : "OFF")}";
+
+            if (b is IMyShipConnector conn)
+                return $"Connector|{conn.Status}";
+
+            if (b is IMyLandingGear gear)
+                return $"LandingGear|{gear.LockMode}";
+
+            if (b is IMyThrust thrust)
+                return $"Thrust|{(thrust.Enabled ? $"ON/{thrust.ThrustOverridePercentage * 100f:0}%" : "OFF")}";
+
+            if (b is IMyLightingBlock light)
+                return $"Light|{(light.Enabled ? "ON" : "OFF")}";
+
+            if (b is IMyGasTank tank)
+            {
+                string gasType = subtype.IndexOf("Hydrogen", StringComparison.OrdinalIgnoreCase) >= 0 ? "H2Tank" : "O2Tank";
+                string stockpile = tank.Stockpile ? "|Stockpile" : "";
+                return $"{gasType}|{(tank.FilledRatio * 100):0}%{stockpile}|{(tank.Enabled ? "ON" : "OFF")}";
+            }
+
+            if (b is IMyGasGenerator gen)
+            {
+                string state = gen.Enabled ? "ON" : "OFF";
+                return $"O2H2Gen|{state}";
+            }
+
+            if (b is IMyAirVent vent)
+            {
+                if (!vent.CanPressurize)
+                    return $"AirVent|Depressurized/Leak|{(vent.Enabled ? "ON" : "OFF")}";
+                string mode = vent.Depressurize ? "Depressurize" : "Pressurize";
+                return $"AirVent|{(vent.GetOxygenLevel() * 100f):0}%|{mode}";
+            }
+
+            if (b is IMyRefinery refinery)
+            {
+                string status = !refinery.Enabled ? "OFF" : (refinery.IsProducing ? "Refining" : "Idle");
+                return $"Refinery|{status}";
+            }
+
+            if (b is IMyAssembler assembler)
+            {
+                string status = !assembler.Enabled ? "OFF" : (assembler.IsProducing ? "Building" : "Idle");
+                string mode = assembler.Mode == MyAssemblerMode.Disassembly ? "|Disassemble" : "";
+                return $"Assembler|{status}{mode}";
+            }
+
+            if (b is IMyCargoContainer && b.HasInventory)
+            {
+                var inv = b.GetInventory(0);
+                if (inv != null)
+                {
+                    float maxVol = (float)inv.MaxVolume;
+                    float curVol = (float)inv.CurrentVolume;
+                    float pct = maxVol > 0f ? (curVol / maxVol) * 100f : 0f;
+                    return $"Cargo|{pct:0}% ({curVol * 1000f:0}/{maxVol * 1000f:0}L)";
+                }
+            }
+
+            if (b is IMyFunctionalBlock func)
+            {
+                string shortType = string.IsNullOrEmpty(subtype) ? "Block" : subtype;
+                return $"{shortType}|{(func.Enabled ? "ON" : "OFF")}";
+            }
+
+            return string.IsNullOrEmpty(subtype) ? "Terminal" : subtype;
         }
 
-        private static List<string> ExtractSignificantWords(string lower)
+        private static string RemoveAccents(string text)
         {
-            var words = lower.Split(new[] { ' ', ',', '.', ';', ':', '!', '?', '(', ')', '[', ']' }, StringSplitOptions.RemoveEmptyEntries);
-            var result = new List<string>();
-            foreach (var w in words)
-            {
-                if (w.Length < 4) continue;
-                if (StopWords.Contains(w)) continue;
-                result.Add(w);
-            }
-            return result;
+            return text
+                .Replace('á', 'a').Replace('é', 'e').Replace('í', 'i')
+                .Replace('ó', 'o').Replace('ú', 'u').Replace('ü', 'u');
         }
     }
 }

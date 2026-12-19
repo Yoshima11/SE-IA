@@ -38,6 +38,7 @@
     <WarningLevel>4</WarningLevel>
   </PropertyGroup>
 
+  <!-- Game references -->
   <ItemGroup>
     <Reference Include="DirectShowLib, Version=2.1.0.1599, Culture=neutral, PublicKeyToken=null">
       <HintPath>$(Bin64Dir)DirectShowLib.dll</HintPath>
@@ -233,36 +234,33 @@
     </Reference>
   </ItemGroup>
 
+  <!-- NuGet packages: ONNX Runtime GPU (CUDA + CPU) + ROCm (MIGraphX) + tokenizer -->
   <ItemGroup>
     <PackageReference Include="Lib.Harmony" Version="2.4.2" />
     <PackageReference Include="Mono.Cecil" Version="0.11.6" />
-    <PackageReference Include="Microsoft.ML.OnnxRuntimeGenAI" Version="0.20.0" />
-    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.32.0" />
+    <PackageReference Include="Microsoft.ML.OnnxRuntime.Gpu" Version="1.24.1" />
+    <PackageReference Include="InferenceEngine.ROCm.Runtime.linux-x64" Version="1.24.1.66" />
+    <PackageReference Include="Tokenizers.HuggingFace" Version="2.23.1" />
   </ItemGroup>
 
-  <ItemGroup>
-    <None Include="$(NuGetPackageRoot)microsoft.ml.onnxruntimegenai/0.20.0/runtimes/linux-x64/native/*.so">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-      <Link>%(Filename)%(Extension)</Link>
-    </None>
-    <None Include="$(NuGetPackageRoot)microsoft.ml.onnxruntime/1.32.0/runtimes/linux-x64/native/*.so">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-      <Link>%(Filename)%(Extension)</Link>
-    </None>
-  </ItemGroup>
-
-  <Target Name="DeployNativeLibs" AfterTargets="DeployPlugin"
-          Condition="'$(PluginDirectory)' != ''">
+  <!-- Native libs copied to ClientPlugin/native/ so Pulsar's source build picks them up -->
+  <Target Name="CopyNativeToSource" BeforeTargets="Build">
     <ItemGroup>
-      <PulsarNativeLibs Include="$(TargetDir)*.so" />
+      <LinuxNative Include="$(NuGetPackageRoot)microsoft.ml.onnxruntime.gpu/1.24.1/runtimes/linux-x64/native/*.so" />
+      <WindowsNative Include="$(NuGetPackageRoot)microsoft.ml.onnxruntime.gpu/1.24.1/runtimes/win-x64/native/*.dll" />
+      <RocmNative Include="$(NuGetPackageRoot)inferenceengine.rocm.runtime.linux-x64/1.24.1.66/runtimes/linux-x64/native/*.so" />
     </ItemGroup>
-    <Copy Condition="'@(PulsarNativeLibs)' != ''"
-          SourceFiles="@(PulsarNativeLibs)"
-          DestinationFolder="$(PluginDirectory)"
-          SkipUnchangedFiles="true" />
-    <Message Condition="'@(PulsarNativeLibs)' != ''" Importance="high"
-             Text="Copiadas @(PulsarNativeLibs->Count()) librerías nativas a $(PluginDirectory)" />
+    <Copy SourceFiles="@(LinuxNative)" DestinationFolder="$(MSBuildProjectDirectory)/native/linux-x64/" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(WindowsNative)" DestinationFolder="$(MSBuildProjectDirectory)/native/win-x64/" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(RocmNative)" DestinationFolder="$(MSBuildProjectDirectory)/native/linux-rocm-x64/" SkipUnchangedFiles="true" />
   </Target>
+
+  <!-- Embed native libs as resources so they travel with plugin.dll -->
+  <ItemGroup>
+    <EmbeddedResource Include="native/linux-x64/*.so" />
+    <EmbeddedResource Include="native/win-x64/*.dll" />
+    <EmbeddedResource Include="native/linux-rocm-x64/*.so" />
+  </ItemGroup>
 
   <Target Name="ValidateProps" BeforeTargets="PrepareForBuild">
     <Error Condition="'$(Bin64)' == ''"
@@ -281,10 +279,8 @@
       <PulsarEdition Condition="$(TargetFramework.StartsWith('net4'))">Legacy</PulsarEdition>
       <PulsarEdition Condition="'$(PulsarEdition)' == '' And Exists('$(Pulsar)$(PathSeparator)Interim')">Interim</PulsarEdition>
       <PulsarEdition Condition="'$(PulsarEdition)' == '' And '$(TargetFrameworks)' == ''">Legacy</PulsarEdition>
-
       <PulsarEditionDir Condition="'$(PulsarEdition)' != ''">$(Pulsar)$(PathSeparator)$(PulsarEdition)</PulsarEditionDir>
       <PulsarEdition Condition="'$(PulsarEditionDir)' != '' And !Exists('$(PulsarEditionDir)')"></PulsarEdition>
-
       <PluginDirectory Condition="'$(PulsarEdition)' != ''">$(PulsarEditionDir)$(PathSeparator)Local$(PathSeparator)$(AssemblyName)</PluginDirectory>
       <PluginDataFile>$(RepoRoot)$(AssemblyName).xml</PluginDataFile>
     </PropertyGroup>

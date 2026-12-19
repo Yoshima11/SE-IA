@@ -1,4 +1,6 @@
 private string _last = "";
+private readonly StringBuilder _batchOut = new StringBuilder();
+private readonly System.Globalization.CultureInfo _inv = System.Globalization.CultureInfo.InvariantCulture;
 
 public Program()
 {
@@ -9,10 +11,12 @@ public void Main(string argument, UpdateType updateSource)
 {
     string data = Me.CustomData;
     if (string.IsNullOrEmpty(data)) return;
-    if (data.StartsWith("STATE|")) return;
+    if (data.StartsWith("RES|") || data.StartsWith("STATE|")) return;
     if (data == _last) return;
+
     _last = data;
     Me.CustomData = "";
+    _batchOut.Clear();
 
     var commands = data.Split(';');
     foreach (var cmd in commands)
@@ -21,6 +25,18 @@ public void Main(string argument, UpdateType updateSource)
         if (string.IsNullOrEmpty(trimmed)) continue;
         ProcessCommand(trimmed);
     }
+
+    if (_batchOut.Length > 0)
+    {
+        Me.CustomData = "RES|" + _batchOut.ToString();
+    }
+}
+
+private void Reply(string status, string detail)
+{
+    Echo($"{status}: {detail}");
+    string clean = (detail ?? "").Replace("|", "/").Replace(";", ",");
+    _batchOut.Append(status).Append('|').Append(clean).Append(';');
 }
 
 private void ProcessCommand(string data)
@@ -28,390 +44,494 @@ private void ProcessCommand(string data)
     var p = data.Split('|');
     if (p.Length == 0) return;
 
-    Echo("CMD: " + data);
-
-    if (p[0] == "STOP")       { HandleStop(); return; }
-    if (p[0] == "LIGHTS")     { HandleLights(p); return; }
-    if (p[0] == "THRUST")     { HandleThrust(p); return; }
-    if (p[0] == "GYRO")       { HandleGyro(p); return; }
-    if (p[0] == "ACTIVATE")   { HandleActivate(p); return; }
-    if (p[0] == "INVOKE")     { HandleInvoke(p); return; }
-    if (p[0] == "SET_PROP")   { HandleSetProperty(p); return; }
-    if (p[0] == "GET_PROP")   { HandleGetProperty(p); return; }
-    if (p[0] == "LIST_PROPS") { HandleListProps(p); return; }
-
-    Echo("Accion desconocida: " + p[0]);
+    switch (p[0])
+    {
+        case "STOP":       HandleStop(); break;
+        case "LIGHTS":     HandleLights(p); break;
+        case "THRUST":     HandleThrust(p); break;
+        case "GYRO":       HandleGyro(p); break;
+        case "ACTIVATE":   HandleActivate(p); break;
+        case "INVOKE":     HandleInvoke(p); break;
+        case "SET_PROP":   HandleSetProperty(p); break;
+        case "GET_PROP":   HandleGetProperty(p); break;
+        case "LIST_PROPS": HandleListProps(p); break;
+        default:           Reply("ERR", $"Acción desconocida: {p[0]}"); break;
+    }
 }
 
 private IMyTerminalBlock FindBlock(string name)
 {
-    var block = GridTerminalSystem.GetBlockWithName(name);
-    if (block != null) return block;
+    if (string.IsNullOrEmpty(name)) return null;
 
     var all = new List<IMyTerminalBlock>();
-    GridTerminalSystem.GetBlocksOfType<IMyTerminalBlock>(all, null);
+    GridTerminalSystem.GetBlocksOfType<IMyTerminalBlock>(all, b => b.CubeGrid == Me.CubeGrid);
 
     foreach (var b in all)
-    {
-        string cn = b.CustomName;
-        if (cn != null && cn.Equals(name, StringComparison.OrdinalIgnoreCase))
+        if (!string.IsNullOrEmpty(b.CustomName) && b.CustomName.Equals(name, StringComparison.OrdinalIgnoreCase))
             return b;
-    }
 
     foreach (var b in all)
-    {
-        string sub = b.BlockDefinition.SubtypeName;
-        if (sub != null && sub.Equals(name, StringComparison.OrdinalIgnoreCase))
+        if (!string.IsNullOrEmpty(b.BlockDefinition.SubtypeName) && b.BlockDefinition.SubtypeName.Equals(name, StringComparison.OrdinalIgnoreCase))
             return b;
-    }
 
     foreach (var b in all)
-    {
-        string cn = b.CustomName;
-        if (cn != null && cn.IndexOf(name, StringComparison.OrdinalIgnoreCase) >= 0)
+        if (!string.IsNullOrEmpty(b.CustomName) && b.CustomName.IndexOf(name, StringComparison.OrdinalIgnoreCase) >= 0)
             return b;
-    }
 
     foreach (var b in all)
-    {
-        string sub = b.BlockDefinition.SubtypeName;
-        if (sub != null && sub.IndexOf(name, StringComparison.OrdinalIgnoreCase) >= 0)
+        if (!string.IsNullOrEmpty(b.BlockDefinition.SubtypeName) && b.BlockDefinition.SubtypeName.IndexOf(name, StringComparison.OrdinalIgnoreCase) >= 0)
             return b;
-    }
 
     return null;
 }
 
-private float ParseF(string s)
+private List<IMyTerminalBlock> FindBlocksOrGroup(string name)
+{
+    var result = new List<IMyTerminalBlock>();
+    if (string.IsNullOrEmpty(name)) return result;
+
+    var groups = new List<IMyBlockGroup>();
+    GridTerminalSystem.GetBlockGroups(groups);
+
+    IMyBlockGroup matchedGroup = null;
+    foreach (var g in groups)
+    {
+        if (g.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) { matchedGroup = g; break; }
+    }
+    if (matchedGroup == null)
+    {
+        foreach (var g in groups)
+        {
+            if (g.Name.IndexOf(name, StringComparison.OrdinalIgnoreCase) >= 0) { matchedGroup = g; break; }
+        }
+    }
+
+    if (matchedGroup != null)
+    {
+        var groupBlocks = new List<IMyTerminalBlock>();
+        matchedGroup.GetBlocksOfType<IMyTerminalBlock>(groupBlocks, b => b.CubeGrid == Me.CubeGrid);
+        if (groupBlocks.Count > 0) return groupBlocks;
+    }
+
+    var single = FindBlock(name);
+    if (single != null) result.Add(single);
+
+    return result;
+}
+
+private float ParseF(string s, float fallback = 0f)
 {
     float v;
-    float.TryParse(s, out v);
-    return v;
+    return float.TryParse(s, System.Globalization.NumberStyles.Float, _inv, out v) ? v : fallback;
 }
 
 private List<IMyThrust> Thrusters()
 {
     var list = new List<IMyThrust>();
-    GridTerminalSystem.GetBlocksOfType<IMyThrust>(list, null);
+    GridTerminalSystem.GetBlocksOfType<IMyThrust>(list, b => b.CubeGrid == Me.CubeGrid);
     return list;
 }
 
 private List<IMyGyro> Gyros()
 {
     var list = new List<IMyGyro>();
-    GridTerminalSystem.GetBlocksOfType<IMyGyro>(list, null);
+    GridTerminalSystem.GetBlocksOfType<IMyGyro>(list, b => b.CubeGrid == Me.CubeGrid);
     return list;
 }
 
 private void HandleStop()
 {
     foreach (var t in Thrusters()) t.ThrustOverridePercentage = 0f;
-    foreach (var g in Gyros()) { g.GyroOverride = false; g.Pitch = 0f; g.Yaw = 0f; g.Roll = 0f; }
+    foreach (var g in Gyros())
+    {
+        g.GyroOverride = false;
+        g.Pitch = 0f;
+        g.Yaw = 0f;
+        g.Roll = 0f;
+    }
 
     var ships = new List<IMyShipController>();
-    GridTerminalSystem.GetBlocksOfType<IMyShipController>(ships, null);
+    GridTerminalSystem.GetBlocksOfType<IMyShipController>(ships, b => b.CubeGrid == Me.CubeGrid);
     foreach (var s in ships) s.DampenersOverride = true;
-    Echo("STOP");
+
+    Reply("OK", "Nave detenida e inercia activada");
 }
 
 private void HandleLights(string[] p)
 {
-    if (p.Length < 2) return;
-    bool on = p[1] == "true";
+    if (p.Length < 2) { Reply("ERR", "LIGHTS sin parámetro"); return; }
+    bool on = p[1].Equals("true", StringComparison.OrdinalIgnoreCase);
     int count = 0;
 
     var lights = new List<IMyLightingBlock>();
-    GridTerminalSystem.GetBlocksOfType<IMyLightingBlock>(lights, null);
+    GridTerminalSystem.GetBlocksOfType<IMyLightingBlock>(lights, b => b.CubeGrid == Me.CubeGrid);
     foreach (var l in lights) { l.Enabled = on; count++; }
 
-    var reflectors = new List<IMyReflectorLight>();
-    GridTerminalSystem.GetBlocksOfType<IMyReflectorLight>(reflectors, null);
-    foreach (var r in reflectors) { r.Enabled = on; count++; }
-
-    Echo($"LIGHTS {(on ? "ON" : "OFF")} ({count} bloques)");
+    Reply("OK", $"{count} luces {(on ? "encendidas" : "apagadas")}");
 }
 
 private void HandleThrust(string[] p)
 {
-    if (p.Length < 3) return;
-    string axis = p[1];
+    if (p.Length < 3) { Reply("ERR", "THRUST incompleto"); return; }
+    string axis = p[1].ToLowerInvariant();
     float value = Math.Abs(ParseF(p[2]));
     if (value > 1f) value = 1f;
 
     var grid = Me.CubeGrid.WorldMatrix;
     Vector3D target;
-    if      (axis == "forward")  target = -grid.Forward;
-    else if (axis == "backward") target =  grid.Forward;
-    else if (axis == "left")     target = -grid.Right;
-    else if (axis == "right")    target =  grid.Right;
-    else if (axis == "up")       target = -grid.Up;
-    else if (axis == "down")     target =  grid.Up;
-    else { Echo("THRUST eje desconocido: " + axis); return; }
+    switch (axis)
+    {
+        case "forward":  target = -grid.Forward; break;
+        case "backward": target =  grid.Forward; break;
+        case "left":     target = -grid.Right;   break;
+        case "right":    target =  grid.Right;   break;
+        case "up":       target = -grid.Up;      break;
+        case "down":     target =  grid.Up;      break;
+        default:
+            Reply("ERR", $"Eje de empuje desconocido: {axis}");
+            return;
+    }
 
     int applied = 0;
     foreach (var t in Thrusters())
     {
-        var dir = t.WorldMatrix.Forward;
-        bool aligned = Vector3D.Dot(dir, target) > 0.9;
+        bool aligned = Vector3D.Dot(t.WorldMatrix.Forward, target) > 0.9;
         t.ThrustOverridePercentage = aligned ? value : 0f;
         if (aligned) applied++;
     }
-    Echo($"THRUST {axis} {value} ({applied} thrusters)");
+
+    if (applied == 0)
+        Reply("ERR", $"No hay propulsores en dirección {axis}");
+    else
+        Reply("OK", $"Empuje {axis} al {(value * 100f):0}% ({applied} propulsores)");
 }
 
 private void HandleGyro(string[] p)
 {
-    if (p.Length < 4) return;
+    if (p.Length < 4) { Reply("ERR", "GYRO incompleto"); return; }
     float pitch = ParseF(p[1]);
     float yaw   = ParseF(p[2]);
     float roll  = ParseF(p[3]);
 
-    int count = 0;
-    foreach (var g in Gyros())
+    var gyros = Gyros();
+    if (gyros.Count == 0) { Reply("ERR", "No hay giroscopios en la nave"); return; }
+
+    foreach (var g in gyros)
     {
         g.GyroOverride = true;
         g.Pitch = pitch;
         g.Yaw   = yaw;
         g.Roll  = roll;
-        count++;
     }
-    Echo($"GYRO {pitch} {yaw} {roll} ({count} gyros)");
+    Reply("OK", $"Giroscopios ({gyros.Count}) ajustados P:{pitch:0.##} Y:{yaw:0.##} R:{roll:0.##}");
 }
 
 private void HandleActivate(string[] p)
 {
-    if (p.Length < 2) return;
+    if (p.Length < 2) { Reply("ERR", "ACTIVATE sin bloque"); return; }
     string blockName = p[1];
     var block = FindBlock(blockName);
-    if (block == null) { Echo("ACTIVATE: bloque no encontrado: " + blockName); return; }
+    if (block == null) { Reply("ERR", $"Bloque '{blockName}' no encontrado"); return; }
 
     var timer = block as IMyTimerBlock;
-    if (timer != null) { timer.StartCountdown(); Echo("ACTIVATE Timer: " + blockName); return; }
+    if (timer != null) { timer.StartCountdown(); Reply("OK", $"Temporizador '{block.CustomName}' iniciado"); return; }
 
     var functional = block as IMyFunctionalBlock;
-    if (functional != null) { functional.Enabled = true; Echo("ACTIVATE Functional: " + blockName); return; }
+    if (functional != null) { functional.Enabled = true; Reply("OK", $"'{block.CustomName}' activado"); return; }
 
-    Echo("ACTIVATE: tipo no soportado: " + blockName);
+    Reply("ERR", $"'{block.CustomName}' no soporta activación");
 }
 
 private void HandleInvoke(string[] p)
 {
-    if (p.Length < 3) return;
-    string blockName = p[1];
+    if (p.Length < 3) { Reply("ERR", "INVOKE incompleto"); return; }
+    string targetName = p[1];
     string method = p[2];
 
-    var block = FindBlock(blockName);
-    if (block == null) { Echo("INVOKE: bloque no encontrado: " + blockName); return; }
+    var targets = FindBlocksOrGroup(targetName);
+    if (targets.Count == 0) { Reply("ERR", $"Bloque o grupo '{targetName}' no encontrado"); return; }
 
-    if (method == "StartCountdown")  { var t = block as IMyTimerBlock; if (t != null) { t.StartCountdown();  Echo("INVOKE " + blockName + ".StartCountdown"); return; } }
-    if (method == "StopCountdown")   { var t = block as IMyTimerBlock; if (t != null) { t.StopCountdown();   Echo("INVOKE " + blockName + ".StopCountdown"); return; } }
-    if (method == "Trigger")         { var t = block as IMyTimerBlock; if (t != null) { t.Trigger();         Echo("INVOKE " + blockName + ".Trigger"); return; } }
+    int okCount = 0;
+    string lastMsg = "";
+    foreach (var block in targets)
+    {
+        string msg;
+        if (InvokeOnSingleBlock(block, method, out msg))
+        {
+            okCount++;
+            lastMsg = msg;
+        }
+    }
 
-    if (method == "Connect")         { var c = block as IMyShipConnector; if (c != null) { c.Connect();    Echo("INVOKE " + blockName + ".Connect"); return; } }
-    if (method == "Disconnect")      { var c = block as IMyShipConnector; if (c != null) { c.Disconnect(); Echo("INVOKE " + blockName + ".Disconnect"); return; } }
+    if (okCount == 0)
+        Reply("ERR", $"Ningún bloque en '{targetName}' soporta '{method}'");
+    else if (targets.Count == 1)
+        Reply("OK", lastMsg);
+    else
+        Reply("OK", $"Grupo '{targetName}': {method} aplicado a {okCount}/{targets.Count} bloques");
+}
 
-    if (method == "OpenDoor")        { var d = block as IMyDoor; if (d != null) { d.OpenDoor();  Echo("INVOKE " + blockName + ".OpenDoor"); return; } }
-    if (method == "CloseDoor")       { var d = block as IMyDoor; if (d != null) { d.CloseDoor(); Echo("INVOKE " + blockName + ".CloseDoor"); return; } }
-    if (method == "Open")            { var d = block as IMyDoor; if (d != null) { d.OpenDoor();  Echo("INVOKE " + blockName + ".Open"); return; } }
-    if (method == "Close")           { var d = block as IMyDoor; if (d != null) { d.CloseDoor(); Echo("INVOKE " + blockName + ".Close"); return; } }
+private bool InvokeOnSingleBlock(IMyTerminalBlock block, string method, out string msg)
+{
+    string label = string.IsNullOrEmpty(block.CustomName) ? block.BlockDefinition.SubtypeName : block.CustomName;
+    msg = "";
 
-    if (method == "Extend")          { var pi = block as IMyPistonBase; if (pi != null) { pi.Extend();  Echo("INVOKE " + blockName + ".Extend"); return; } }
-    if (method == "Retract")         { var pi = block as IMyPistonBase; if (pi != null) { pi.Retract(); Echo("INVOKE " + blockName + ".Retract"); return; } }
-    if (method == "Reverse")         { var pi = block as IMyPistonBase; if (pi != null) { pi.Reverse(); Echo("INVOKE " + blockName + ".Reverse"); return; } }
+    switch (method)
+    {
+        case "StartCountdown":
+            var t1 = block as IMyTimerBlock;
+            if (t1 != null) { t1.StartCountdown(); msg = $"{label}: cuenta regresiva iniciada"; return true; }
+            break;
+        case "StopCountdown":
+            var t2 = block as IMyTimerBlock;
+            if (t2 != null) { t2.StopCountdown(); msg = $"{label}: cuenta regresiva detenida"; return true; }
+            break;
+        case "Trigger":
+            var t3 = block as IMyTimerBlock;
+            if (t3 != null) { t3.Trigger(); msg = $"{label}: activado"; return true; }
+            break;
+        case "Connect":
+            var c1 = block as IMyShipConnector;
+            if (c1 != null) { c1.Connect(); msg = $"{label}: conectado"; return true; }
+            break;
+        case "Disconnect":
+            var c2 = block as IMyShipConnector;
+            if (c2 != null) { c2.Disconnect(); msg = $"{label}: desconectado"; return true; }
+            break;
+        case "OpenDoor":
+        case "Open":
+            var d1 = block as IMyDoor;
+            if (d1 != null) { d1.OpenDoor(); msg = $"{label}: puerta abierta"; return true; }
+            break;
+        case "CloseDoor":
+        case "Close":
+            var d2 = block as IMyDoor;
+            if (d2 != null) { d2.CloseDoor(); msg = $"{label}: puerta cerrada"; return true; }
+            break;
+        case "Extend":
+            var pi1 = block as IMyPistonBase;
+            if (pi1 != null) { pi1.Extend(); msg = $"{label}: extendiendo"; return true; }
+            break;
+        case "Retract":
+            var pi2 = block as IMyPistonBase;
+            if (pi2 != null) { pi2.Retract(); msg = $"{label}: retrayendo"; return true; }
+            break;
+        case "Reverse":
+            var pi3 = block as IMyPistonBase;
+            if (pi3 != null) { pi3.Reverse(); msg = $"{label}: invertido"; return true; }
+            break;
+        case "Attach":
+            var r1 = block as IMyMotorStator;
+            if (r1 != null) { r1.Attach(); msg = $"{label}: rotor acoplado"; return true; }
+            break;
+        case "Detach":
+            var r2 = block as IMyMotorStator;
+            if (r2 != null) { r2.Detach(); msg = $"{label}: rotor desacoplado"; return true; }
+            break;
+        case "Lock":
+            var lg1 = block as IMyLandingGear;
+            if (lg1 != null) { lg1.Lock(); msg = $"{label}: tren bloqueado"; return true; }
+            break;
+        case "Unlock":
+            var lg2 = block as IMyLandingGear;
+            if (lg2 != null) { lg2.Unlock(); msg = $"{label}: tren desbloqueado"; return true; }
+            break;
+        case "Toggle":
+            var f1 = block as IMyFunctionalBlock;
+            if (f1 != null) { f1.Enabled = !f1.Enabled; msg = $"{label}: {(f1.Enabled ? "encendido" : "apagado")}"; return true; }
+            break;
+        case "TurnOn":
+        case "Enable":
+            var f2 = block as IMyFunctionalBlock;
+            if (f2 != null) { f2.Enabled = true; msg = $"{label}: encendido"; return true; }
+            break;
+        case "TurnOff":
+        case "Disable":
+            var f3 = block as IMyFunctionalBlock;
+            if (f3 != null) { f3.Enabled = false; msg = $"{label}: apagado"; return true; }
+            break;
+    }
 
-    if (method == "Attach")          { var r = block as IMyMotorStator; if (r != null) { r.Attach(); Echo("INVOKE " + blockName + ".Attach"); return; } }
-    if (method == "Detach")          { var r = block as IMyMotorStator; if (r != null) { r.Detach(); Echo("INVOKE " + blockName + ".Detach"); return; } }
-
-    if (method == "Lock")            { var lg = block as IMyLandingGear; if (lg != null) { lg.Lock();   Echo("INVOKE " + blockName + ".Lock"); return; } }
-    if (method == "Unlock")          { var lg = block as IMyLandingGear; if (lg != null) { lg.Unlock(); Echo("INVOKE " + blockName + ".Unlock"); return; } }
-
-    if (method == "Toggle")          { var f = block as IMyFunctionalBlock; if (f != null) { f.Enabled = !f.Enabled; Echo("INVOKE " + blockName + ".Toggle"); return; } }
-    if (method == "TurnOn")          { var f = block as IMyFunctionalBlock; if (f != null) { f.Enabled = true;   Echo("INVOKE " + blockName + ".TurnOn"); return; } }
-    if (method == "TurnOff")         { var f = block as IMyFunctionalBlock; if (f != null) { f.Enabled = false;  Echo("INVOKE " + blockName + ".TurnOff"); return; } }
-    if (method == "Enable")          { var f = block as IMyFunctionalBlock; if (f != null) { f.Enabled = true;   Echo("INVOKE " + blockName + ".Enable"); return; } }
-    if (method == "Disable")         { var f = block as IMyFunctionalBlock; if (f != null) { f.Enabled = false;  Echo("INVOKE " + blockName + ".Disable"); return; } }
-
-    Echo("INVOKE: método no soportado o bloque incompatible: " + blockName + "." + method);
+    return false;
 }
 
 private void HandleSetProperty(string[] p)
 {
-    if (p.Length < 5) return;
-    string blockName = p[1];
+    if (p.Length < 5) { Reply("ERR", "SET_PROP incompleto"); return; }
+    string targetName = p[1];
     string propId = p[2];
     string value = p[4];
 
-    var block = FindBlock(blockName);
-    if (block == null) { Echo("SET_PROP: bloque no encontrado: " + blockName); return; }
+    var targets = FindBlocksOrGroup(targetName);
+    if (targets.Count == 0) { Reply("ERR", $"Bloque o grupo '{targetName}' no encontrado"); return; }
 
-    var terminal = block as IMyTerminalBlock;
-    if (terminal != null)
+    int okCount = 0;
+    string lastMsg = "";
+    foreach (var block in targets)
     {
-        if (propId == "ShowOnHUD")
+        string msg;
+        if (SetPropertyOnSingleBlock(block, propId, value, out msg))
         {
-            terminal.ShowOnHUD = (value == "true");
-            Echo($"SET_PROP {blockName}.ShowOnHUD = {terminal.ShowOnHUD}");
-            return;
+            okCount++;
+            lastMsg = msg;
         }
-        if (propId == "ShowInTerminal")
-        {
-            terminal.ShowInTerminal = (value == "true");
-            Echo($"SET_PROP {blockName}.ShowInTerminal = {terminal.ShowInTerminal}");
-            return;
-        }
-        if (propId == "ShowInInventory")
-        {
-            terminal.ShowInInventory = (value == "true");
-            Echo($"SET_PROP {blockName}.ShowInInventory = {terminal.ShowInInventory}");
-            return;
-        }
-        if (propId == "ShowInToolbarConfig")
-        {
-            terminal.ShowInToolbarConfig = (value == "true");
-            Echo($"SET_PROP {blockName}.ShowInToolbarConfig = {terminal.ShowInToolbarConfig}");
-            return;
-        }
-        if (propId == "Name" || propId == "CustomName")
-        {
-            terminal.CustomName = value;
-            Echo($"SET_PROP {blockName}.CustomName = {value}");
-            return;
-        }
+    }
+
+    if (okCount == 0)
+        Reply("ERR", $"Propiedad '{propId}' no aplicable en '{targetName}'");
+    else if (targets.Count == 1)
+        Reply("OK", lastMsg);
+    else
+        Reply("OK", $"Grupo '{targetName}': {propId} = {value} ({okCount}/{targets.Count} bloques)");
+}
+
+private bool SetPropertyOnSingleBlock(IMyTerminalBlock block, string propId, string value, out string msg)
+{
+    string label = string.IsNullOrEmpty(block.CustomName) ? block.BlockDefinition.SubtypeName : block.CustomName;
+    msg = "";
+
+    if (propId == "ShowOnHUD")           { block.ShowOnHUD = value.Equals("true", StringComparison.OrdinalIgnoreCase); msg = $"{label}.ShowOnHUD = {block.ShowOnHUD}"; return true; }
+    if (propId == "ShowInTerminal")      { block.ShowInTerminal = value.Equals("true", StringComparison.OrdinalIgnoreCase); msg = $"{label}.ShowInTerminal = {block.ShowInTerminal}"; return true; }
+    if (propId == "ShowInInventory")     { block.ShowInInventory = value.Equals("true", StringComparison.OrdinalIgnoreCase); msg = $"{label}.ShowInInventory = {block.ShowInInventory}"; return true; }
+    if (propId == "ShowInToolbarConfig") { block.ShowInToolbarConfig = value.Equals("true", StringComparison.OrdinalIgnoreCase); msg = $"{label}.ShowInToolbarConfig = {block.ShowInToolbarConfig}"; return true; }
+    if (propId == "Name" || propId == "CustomName")
+    {
+        block.CustomName = value;
+        msg = $"Bloque renombrado a '{value}'";
+        return true;
     }
 
     var light = block as IMyLightingBlock;
     if (light != null)
     {
-        if (propId == "Intensity") { float v; float.TryParse(value, out v); light.Intensity = v; Echo($"SET_PROP {blockName}.Intensity = {v}"); return; }
+        if (propId == "Intensity")            { light.Intensity = ParseF(value); msg = $"{label}.Intensity = {light.Intensity:0.##}"; return true; }
+        if (propId == "Falloff")              { light.Falloff = ParseF(value); msg = $"{label}.Falloff = {light.Falloff:0.##}"; return true; }
+        if (propId == "Radius")               { light.Radius = ParseF(value); msg = $"{label}.Radius = {light.Radius:0.##}"; return true; }
+        if (propId == "BlinkIntervalSeconds") { light.BlinkIntervalSeconds = ParseF(value); msg = $"{label}.BlinkInterval = {light.BlinkIntervalSeconds:0.##}s"; return true; }
+        if (propId == "BlinkLength")          { light.BlinkLength = ParseF(value); msg = $"{label}.BlinkLength = {light.BlinkLength:0.##}"; return true; }
+        if (propId == "BlinkOffset")          { light.BlinkOffset = ParseF(value); msg = $"{label}.BlinkOffset = {light.BlinkOffset:0.##}"; return true; }
         if (propId == "Color")
         {
             var parts = value.Split(',');
             if (parts.Length == 3)
             {
-                light.Color = new Color(float.Parse(parts[0]), float.Parse(parts[1]), float.Parse(parts[2]));
-                Echo($"SET_PROP {blockName}.Color = {value}");
-                return;
+                light.Color = new Color(ParseF(parts[0]), ParseF(parts[1]), ParseF(parts[2]));
+                msg = $"{label}.Color = {value}";
+                return true;
             }
+            return false;
         }
-        if (propId == "Falloff") { float v; float.TryParse(value, out v); light.Falloff = v; Echo($"SET_PROP {blockName}.Falloff = {v}"); return; }
-        if (propId == "Radius") { float v; float.TryParse(value, out v); light.Radius = v; Echo($"SET_PROP {blockName}.Radius = {v}"); return; }
-        if (propId == "BlinkIntervalSeconds") { float v; float.TryParse(value, out v); light.BlinkIntervalSeconds = v; Echo($"SET_PROP {blockName}.BlinkIntervalSeconds = {v}"); return; }
-        if (propId == "BlinkLength") { float v; float.TryParse(value, out v); light.BlinkLength = v; Echo($"SET_PROP {blockName}.BlinkLength = {v}"); return; }
-        if (propId == "BlinkOffset") { float v; float.TryParse(value, out v); light.BlinkOffset = v; Echo($"SET_PROP {blockName}.BlinkOffset = {v}"); return; }
     }
 
     var thrust = block as IMyThrust;
-    if (thrust != null)
+    if (thrust != null && (propId == "ThrustOverridePercentage" || propId == "ThrustOverride"))
     {
-        if (propId == "ThrustOverridePercentage" || propId == "ThrustOverride")
-        {
-            float v; float.TryParse(value, out v);
-            thrust.ThrustOverridePercentage = v;
-            Echo($"SET_PROP {blockName}.ThrustOverridePercentage = {v}");
-            return;
-        }
+        thrust.ThrustOverridePercentage = ParseF(value);
+        msg = $"{label}.Thrust = {(thrust.ThrustOverridePercentage * 100f):0}%";
+        return true;
     }
 
     var battery = block as IMyBatteryBlock;
-    if (battery != null)
+    if (battery != null && propId == "ChargeMode")
     {
-        if (propId == "ChargeMode")
-        {
-            if (value == "Recharge") battery.ChargeMode = ChargeMode.Recharge;
-            else if (value == "Discharge") battery.ChargeMode = ChargeMode.Discharge;
-            else battery.ChargeMode = ChargeMode.Auto;
-            Echo($"SET_PROP {blockName}.ChargeMode = {battery.ChargeMode}");
-            return;
-        }
+        if (value.Equals("Recharge", StringComparison.OrdinalIgnoreCase)) battery.ChargeMode = ChargeMode.Recharge;
+        else if (value.Equals("Discharge", StringComparison.OrdinalIgnoreCase)) battery.ChargeMode = ChargeMode.Discharge;
+        else battery.ChargeMode = ChargeMode.Auto;
+        msg = $"{label}.ChargeMode = {battery.ChargeMode}";
+        return true;
     }
 
     var props = new List<ITerminalProperty>();
     block.GetProperties(props, null);
     ITerminalProperty target = null;
     foreach (var pr in props)
-        if (pr.Id == propId) { target = pr; break; }
-    if (target == null) { Echo("SET_PROP: propiedad no encontrada: " + propId + " en " + blockName); return; }
+        if (pr.Id.Equals(propId, StringComparison.OrdinalIgnoreCase)) { target = pr; break; }
+
+    if (target == null) return false;
 
     try
     {
         if (target.TypeName == "Boolean")
-            target.AsBool().SetValue(block, value == "true");
+            target.AsBool().SetValue(block, value.Equals("true", StringComparison.OrdinalIgnoreCase));
         else if (target.TypeName == "Float")
-        {
-            float v; float.TryParse(value, out v);
-            target.AsFloat().SetValue(block, v);
-        }
+            target.AsFloat().SetValue(block, ParseF(value));
         else if (target.TypeName == "Color")
         {
             var parts = value.Split(',');
             if (parts.Length == 3)
-            {
-                var c = new Color(float.Parse(parts[0]), float.Parse(parts[1]), float.Parse(parts[2]));
-                target.AsColor().SetValue(block, c);
-            }
+                target.AsColor().SetValue(block, new Color(ParseF(parts[0]), ParseF(parts[1]), ParseF(parts[2])));
+            else return false;
         }
         else if (target.TypeName == "Int64" || target.TypeName == "Enum")
         {
-            long v; long.TryParse(value, out v);
-            var intProp = target as ITerminalProperty<long>;
-            if (intProp != null) intProp.SetValue(block, v);
-            else { Echo("SET_PROP: no se pudo convertir a Int64"); return; }
+            long v;
+            if (long.TryParse(value, out v))
+            {
+                var intProp = target as ITerminalProperty<long>;
+                if (intProp != null) intProp.SetValue(block, v);
+                else return false;
+            }
+            else return false;
         }
         else if (target.TypeName == "String")
         {
             var strProp = target as ITerminalProperty<string>;
             if (strProp != null) strProp.SetValue(block, value);
-            else { Echo("SET_PROP: no se pudo convertir a String"); return; }
+            else return false;
         }
-        else { Echo("SET_PROP: tipo no soportado: " + target.TypeName); return; }
-        Echo($"SET_PROP {blockName}.{propId} = {value}");
+        else return false;
+
+        msg = $"{label}.{target.Id} = {value}";
+        return true;
     }
-    catch (Exception ex) { Echo("SET_PROP error: " + ex.Message); }
+    catch
+    {
+        return false;
+    }
 }
 
 private void HandleGetProperty(string[] p)
 {
-    if (p.Length < 3) return;
+    if (p.Length < 3) { Reply("ERR", "GET_PROP incompleto"); return; }
     string blockName = p[1];
     string propId = p[2];
 
     var block = FindBlock(blockName);
-    if (block == null) { Echo("GET_PROP: bloque no encontrado: " + blockName); return; }
+    if (block == null) { Reply("ERR", $"Bloque '{blockName}' no encontrado"); return; }
+
+    string label = string.IsNullOrEmpty(block.CustomName) ? blockName : block.CustomName;
 
     var battery = block as IMyBatteryBlock;
-    if (battery != null && (propId == "CurrentStoredPower" || propId == "charge" || propId == "energy"))
+    if (battery != null)
     {
-        string v = battery.CurrentStoredPower.ToString();
-        Me.CustomData = $"STATE|GET|{blockName}|CurrentStoredPower|{v}";
-        Echo($"GET_PROP {blockName}.CurrentStoredPower = {v}");
-        return;
-    }
-
-    if (battery != null && (propId == "MaxStoredPower" || propId == "maxpower" || propId == "capacidad"))
-    {
-        string v = battery.MaxStoredPower.ToString();
-        Me.CustomData = $"STATE|GET|{blockName}|MaxStoredPower|{v}";
-        Echo($"GET_PROP {blockName}.MaxStoredPower = {v}");
-        return;
+        if (propId.Equals("CurrentStoredPower", StringComparison.OrdinalIgnoreCase) || propId == "charge" || propId == "energy")
+        {
+            float pct = battery.MaxStoredPower > 0f ? (battery.CurrentStoredPower / battery.MaxStoredPower) * 100f : 0f;
+            Reply("OK", $"{label}: {battery.CurrentStoredPower:0.00}/{battery.MaxStoredPower:0.00} MWh ({pct:0}%)");
+            return;
+        }
+        if (propId.Equals("MaxStoredPower", StringComparison.OrdinalIgnoreCase))
+        {
+            Reply("OK", $"{label} capacidad: {battery.MaxStoredPower:0.00} MWh");
+            return;
+        }
     }
 
     var props = new List<ITerminalProperty>();
     block.GetProperties(props, null);
-
     ITerminalProperty target = null;
     foreach (var pr in props)
-        if (pr.Id == propId) { target = pr; break; }
+        if (pr.Id.Equals(propId, StringComparison.OrdinalIgnoreCase)) { target = pr; break; }
 
-    if (target == null) { Echo("GET_PROP: propiedad no encontrada: " + propId); return; }
-
-    string valueStr = "";
+    if (target == null) { Reply("ERR", $"Propiedad '{propId}' no existe en '{label}'"); return; }
 
     try
     {
+        string valueStr;
         if (target.TypeName == "Boolean")
-            valueStr = target.AsBool().GetValue(block).ToString();
+            valueStr = target.AsBool().GetValue(block) ? "true" : "false";
         else if (target.TypeName == "Float")
-            valueStr = target.AsFloat().GetValue(block).ToString();
+            valueStr = target.AsFloat().GetValue(block).ToString("0.##", _inv);
         else if (target.TypeName == "Color")
         {
             var c = target.AsColor().GetValue(block);
@@ -421,38 +541,43 @@ private void HandleGetProperty(string[] p)
         {
             var intProp = target as ITerminalProperty<long>;
             if (intProp != null) valueStr = intProp.GetValue(block).ToString();
-            else { Echo("GET_PROP: no se pudo leer Int64"); return; }
+            else { Reply("ERR", $"No se pudo leer '{propId}'"); return; }
         }
         else if (target.TypeName == "String")
         {
             var strProp = target as ITerminalProperty<string>;
             if (strProp != null) valueStr = strProp.GetValue(block);
-            else { Echo("GET_PROP: no se pudo leer String"); return; }
+            else { Reply("ERR", $"No se pudo leer '{propId}'"); return; }
         }
-        else { Echo("GET_PROP: tipo no soportado: " + target.TypeName); return; }
-    }
-    catch (Exception ex) { Echo("GET_PROP error: " + ex.Message); return; }
+        else
+        {
+            Reply("ERR", $"Tipo '{target.TypeName}' no soportado");
+            return;
+        }
 
-    Me.CustomData = $"STATE|GET|{blockName}|{propId}|{valueStr}";
-    Echo($"GET_PROP {blockName}.{propId} = {valueStr}");
+        Reply("OK", $"{label}.{target.Id} = {valueStr}");
+    }
+    catch (Exception ex)
+    {
+        Reply("ERR", $"Error leyendo {label}.{propId}: {ex.Message}");
+    }
 }
 
 private void HandleListProps(string[] p)
 {
-    if (p.Length < 2) return;
+    if (p.Length < 2) { Reply("ERR", "LIST_PROPS sin bloque"); return; }
     string blockName = p[1];
 
     var block = FindBlock(blockName);
-    if (block == null) { Echo("LIST_PROPS: bloque no encontrado: " + blockName); return; }
+    if (block == null) { Reply("ERR", $"Bloque '{blockName}' no encontrado"); return; }
 
     var props = new List<ITerminalProperty>();
     block.GetProperties(props, null);
 
-    var sb = new System.Text.StringBuilder();
-    sb.Append("STATE|LIST|").Append(blockName).Append("|");
+    var names = new List<string>();
     foreach (var pr in props)
-        sb.Append(pr.Id).Append(":").Append(pr.TypeName).Append(";");
+        names.Add($"{pr.Id}({pr.TypeName})");
 
-    Me.CustomData = sb.ToString();
-    Echo($"LIST_PROPS {blockName}: {props.Count} propiedades");
+    string label = string.IsNullOrEmpty(block.CustomName) ? blockName : block.CustomName;
+    Reply("OK", $"Props de {label}: {string.Join(", ", names)}");
 }
