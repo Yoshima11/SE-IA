@@ -1,3 +1,4 @@
+
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -10,15 +11,37 @@ namespace ClientPlugin
 {
     public partial class Plugin
     {
-        private const int MaxRelevantBlocks = 14;
+        private const int MaxRelevantBlocks = 50;
 
-        // Mapeo rápido español -> términos técnicos de bloques en SE
         private static readonly Dictionary<string, string[]> KeywordSynonyms = new()
         {
+            ["incompleto"] = new[] { "damage" },
+            ["incompletos"] = new[] { "damage" },
+            ["construido"] = new[] { "damage" },
+            ["construidos"] = new[] { "damage" },
+            ["reparar"] = new[] { "damage" },
+            ["soldar"] = new[] { "damage" },
+            ["averiado"] = new[] { "damage" },
+            ["averiados"] = new[] { "damage" },
+            ["presurizada"] = new[] { "vent", "oxygen" },
+            ["presurizado"] = new[] { "vent", "oxygen" },
+            ["despresurizada"] = new[] { "vent", "oxygen" },
+            ["fuga"] = new[] { "vent", "oxygen" },
+            ["daño"] = new[] { "damage" },
+            ["daños"] = new[] { "damage" },
+            ["dañado"] = new[] { "damage" },
+            ["dañados"] = new[] { "damage" },
+            ["roto"] = new[] { "damage" },
+            ["rotos"] = new[] { "damage" },
             ["solar"] = new[] { "solar" },
             ["solares"] = new[] { "solar" },
-            ["panel"] = new[] { "solar", "lcd", "textpanel" },
-            ["paneles"] = new[] { "solar", "lcd", "textpanel" },
+            ["panel"] = new[] { "solar", "lcd", "textpanel", "button" },
+            ["paneles"] = new[] { "solar", "lcd", "textpanel", "button" },
+            ["boton"] = new[] { "button" },
+            ["botones"] = new[] { "button" },
+            ["detector"] = new[] { "detector", "ore" },
+            ["mineral"] = new[] { "refinery", "detector", "ore" },
+            ["minerales"] = new[] { "refinery", "detector", "ore" },
             ["turbina"] = new[] { "wind", "turbine" },
             ["turbinas"] = new[] { "wind", "turbine" },
             ["eolica"] = new[] { "wind", "turbine" },
@@ -43,7 +66,6 @@ namespace ClientPlugin
             ["ensambladores"] = new[] { "assembler" },
             ["cola"] = new[] { "assembler", "refinery" },
             ["lingotes"] = new[] { "refinery" },
-            ["mineral"] = new[] { "refinery" },
             ["componentes"] = new[] { "assembler" },
             ["contenedor"] = new[] { "cargo", "container" },
             ["contenedores"] = new[] { "cargo", "container" },
@@ -79,8 +101,8 @@ namespace ClientPlugin
             ["tren"] = new[] { "landing", "gear", "magplate" },
             ["aterrizaje"] = new[] { "landing", "gear", "magplate" },
             ["tanque"] = new[] { "tank", "hydrogen", "oxygen" },
-            ["hidrogeno"] = new[] { "hydrogen", "tank", "engine", "generator" },
-            ["oxigeno"] = new[] { "oxygen", "tank", "generator", "vent" },
+            ["hidrogeno"] = new[] { "hydrogen", "tank" },
+            ["oxigeno"] = new[] { "oxygen", "tank", "vent" },
             ["refineria"] = new[] { "refinery" },
             ["ensamblador"] = new[] { "assembler" },
             ["antena"] = new[] { "antenna", "beacon" },
@@ -105,7 +127,7 @@ namespace ClientPlugin
             if (groups.Count > 0)
             {
                 bool mentionsGroup = RemoveAccents(order.ToLowerInvariant()).Contains("grupo");
-                var tmpBlocks = new List<Sandbox.ModAPI.Ingame.IMyTerminalBlock>();
+                var tmpBlocks = new List<IMyTerminalBlock>();
 
                 foreach (var grp in groups)
                 {
@@ -117,11 +139,11 @@ namespace ClientPlugin
                     {
                         foreach (var term in searchTerms)
                         {
-                            if (grpLower == term) score += 15;
-                            else if (grpLower.Contains(term)) score += 10;
+                            if (grpLower == term) score += 10;
+                            else if (grpLower.Contains(term)) score += 6;
                         }
                         if (score > 0 && mentionsGroup)
-                            score += 8;
+                            score += 15;
                     }
                     else
                     {
@@ -188,14 +210,19 @@ namespace ClientPlugin
                         score = 2;
                 }
 
+                bool isDamaged = b.SlimBlock != null && !b.SlimBlock.IsFullIntegrity;
+                if (searchTerms.Contains("damage") && isDamaged)
+                    score += 20;
+
                 if (searchTerms.Count > 0 && score == 0) continue;
 
                 string state = GetCompactBlockState(b, subtype);
                 scored.Add((score, $"- {name} [{state}]"));
             }
 
-            if (scored.Count == 0)
+            if (scored.Count == 0 && searchTerms.Count == 0)
             {
+                // Solo fallback cuando no hay términos de búsqueda
                 foreach (var b in grid.GetFatBlocks<MyCubeBlock>())
                 {
                     var tb = b as IMyTerminalBlock;
@@ -253,6 +280,18 @@ namespace ClientPlugin
 
         private static string GetCompactBlockState(MyCubeBlock b, string subtype)
         {
+            string state = GetBaseBlockState(b, subtype);
+            if (b.SlimBlock != null && !b.SlimBlock.IsFullIntegrity)
+            {
+                float hp = (b.SlimBlock.Integrity / b.SlimBlock.MaxIntegrity) * 100f;
+                string status = b.IsFunctional ? "DAMAGED" : "BROKEN/INCOMPLETE";
+                state += $"|{status} (Integrity:{hp:0}%)";
+            }
+            return state;
+        }
+
+        private static string GetBaseBlockState(MyCubeBlock b, string subtype)
+        {
             if (b is IMyBatteryBlock batt)
             {
                 float pct = batt.MaxStoredPower > 0f ? (batt.CurrentStoredPower / batt.MaxStoredPower) * 100f : 0f;
@@ -266,13 +305,10 @@ namespace ClientPlugin
             }
 
             if (b is IMySolarPanel solar)
-            {
                 return $"SolarPanel|Out:{solar.CurrentOutput * 1000f:0}/{solar.MaxOutput * 1000f:0}kW";
-            }
 
             if (b is IMyPowerProducer powerProd && !(b is IMyBatteryBlock))
             {
-                // Cubre turbinas eólicas (WindTurbine) y motores de hidrógeno (HydrogenEngine)
                 string kind = subtype.IndexOf("Wind", StringComparison.OrdinalIgnoreCase) >= 0 ? "WindTurbine"
                             : subtype.IndexOf("Hydrogen", StringComparison.OrdinalIgnoreCase) >= 0 ? "H2Engine"
                             : "Generator";
@@ -303,10 +339,7 @@ namespace ClientPlugin
             }
 
             if (b is IMyGasGenerator gen)
-            {
-                string state = gen.Enabled ? "ON" : "OFF";
-                return $"O2H2Gen|{state}";
-            }
+                return $"O2H2Gen|{(gen.Enabled ? "ON" : "OFF")}";
 
             if (b is IMyAirVent vent)
             {
@@ -329,6 +362,12 @@ namespace ClientPlugin
                 return $"Assembler|{status}{mode}";
             }
 
+            if (b is IMyOreDetector detector)
+                return $"OreDetector|{(detector.Enabled ? "ON" : "OFF")}";
+
+            if (b is IMyButtonPanel btn)
+                return $"ButtonPanel|{(btn.AnyoneCanUse ? "Public" : "Restricted")}";
+
             if (b is IMyCargoContainer && b.HasInventory)
             {
                 var inv = b.GetInventory(0);
@@ -343,8 +382,9 @@ namespace ClientPlugin
 
             if (b is IMyFunctionalBlock func)
             {
+                string st = !b.IsFunctional ? "BROKEN" : (func.Enabled ? "ON" : "OFF");
                 string shortType = string.IsNullOrEmpty(subtype) ? "Block" : subtype;
-                return $"{shortType}|{(func.Enabled ? "ON" : "OFF")}";
+                return $"{shortType}|{st}";
             }
 
             return string.IsNullOrEmpty(subtype) ? "Terminal" : subtype;

@@ -1,9 +1,9 @@
-
 using System;
 using System.Collections.Generic;
 using System.Linq;
 using Sandbox.Game.Entities;
 using Sandbox.ModAPI.Ingame;
+using SpaceEngineers.Game.ModAPI.Ingame;
 
 namespace ClientPlugin
 {
@@ -17,6 +17,8 @@ namespace ClientPlugin
             var localFeedback = new List<string>();
             var commands = new List<string>();
             var actions = ParseMultipleJsons(json);
+            bool listedBlocks = false;
+            bool invokedGroup = false;
 
             if (actions.Count == 0)
             {
@@ -43,19 +45,29 @@ namespace ClientPlugin
                         break;
                     }
 
+                    case "LIST_BLOCKS":
+                        if (!listedBlocks) { listedBlocks = true; ShowBlockList(grid.DisplayName); }
+                        break;
+
                     case "INVOKE":
                     {
                         var blockName = Extract(a, "block");
                         var method = Extract(a, "method");
                         bool isGroup = GetGridGroups(grid).Any(g => g != null && g.Name.Equals(blockName, StringComparison.OrdinalIgnoreCase));
 
-                        if (!isGroup)
+                        if (isGroup)
                         {
+                            invokedGroup = true;
+                            commands.Add($"INVOKE|{blockName}|{method}");
+                        }
+                        else
+                        {
+                            if (invokedGroup) break; // No permitir que el modelo añada bloques sueltos tras operar un grupo
                             var block = FindBlockInGrid(grid, blockName);
                             if (block == null) { localFeedback.Add($"ERR|Bloque o grupo '{blockName}' no encontrado"); break; }
                             if (!ValidateInvoke(grid, blockName, method, out var err)) { localFeedback.Add($"ERR|{err}"); break; }
+                            commands.Add($"INVOKE|{blockName}|{method}");
                         }
-                        commands.Add($"INVOKE|{blockName}|{method}");
                         break;
                     }
 
@@ -86,6 +98,7 @@ namespace ClientPlugin
 
                     case "LIST_PROPERTIES":
                     {
+                        if (commands.Any(c => c.StartsWith("LIST_PROPS|"))) break;
                         var blockName = Extract(a, "block");
                         commands.Add($"LIST_PROPS|{blockName}");
                         break;
@@ -114,7 +127,8 @@ namespace ClientPlugin
 
                     case "LIGHTS":
                     {
-                        var on = a.Contains("true") ? "true" : "false";
+                        var onVal = Extract(a, "on");
+                        var on = onVal.Equals("true", StringComparison.OrdinalIgnoreCase) ? "true" : "false";
                         commands.Add($"LIGHTS|{on}");
                         break;
                     }
@@ -126,8 +140,24 @@ namespace ClientPlugin
                         break;
                     }
 
-                    case "LIST_BLOCKS":
-                        ShowBlockList(grid.DisplayName);
+                    case "ALERTS":
+                    {
+                        var enabledVal = Extract(a, "enabled");
+                        bool enable = enabledVal.Equals("true", StringComparison.OrdinalIgnoreCase);
+                        _alertsEnabled = enable;
+                        if (!enable) _alertCooldowns.Clear();
+                        localFeedback.Add(enable
+                            ? "OK|Sistema de alertas proactivas activado"
+                            : "OK|Sistema de alertas proactivas desactivado");
+                        break;
+                    }
+
+                    case "REPORT_STATUS":
+                        localFeedback.Add("OK|" + BuildFullShipReport(grid));
+                        break;
+
+                    case "REPORT_DAMAGE":
+                        localFeedback.Add("OK|" + BuildDamageReport(grid));
                         break;
 
                     default:
@@ -151,6 +181,85 @@ namespace ClientPlugin
             }
 
             return localFeedback;
+        }
+
+        private static string BuildFullShipReport(MyCubeGrid grid)
+        {
+            float batCur = 0f, batMax = 0f, powOut = 0f, powMax = 0f;
+            double h2Cur = 0, h2Cap = 0, o2Cur = 0, o2Cap = 0;
+            int damaged = 0, totalVents = 0, pressurizedVents = 0;
+
+            foreach (var b in grid.GetFatBlocks<MyCubeBlock>())
+            {
+                if (b.SlimBlock != null && !b.SlimBlock.IsFullIntegrity) damaged++;
+
+                if (b is IMyBatteryBlock bat)
+                {
+                    batCur += bat.CurrentStoredPower;
+                    batMax += bat.MaxStoredPower;
+                    powOut += bat.CurrentOutput;
+                    powMax += bat.MaxOutput;
+                }
+                else if (b is IMyPowerProducer prod)
+                {
+                    powOut += prod.CurrentOutput;
+                    powMax += prod.MaxOutput;
+                }
+                else if (b is IMyGasTank tank)
+                {
+                    string sub = "";
+                    try { sub = b.BlockDefinition.Id.SubtypeName ?? ""; } catch { }
+                    if (sub.IndexOf("Hydrogen", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        h2Cap += tank.Capacity;
+                        h2Cur += tank.Capacity * tank.FilledRatio;
+                    }
+                    else
+                    {
+                        o2Cap += tank.Capacity;
+                        o2Cur += tank.Capacity * tank.FilledRatio;
+                    }
+                }
+                else if (b is IMyAirVent vent)
+                {
+                    totalVents++;
+                    if (vent.CanPressurize && vent.GetOxygenLevel() > 0.5f) pressurizedVents++;
+                }
+            }
+
+            var parts = new List<string>();
+            if (batMax > 0f) parts.Add($"Baterías: {(batCur / batMax * 100f):0}% ({batCur:0.0}/{batMax:0.0} MWh)");
+            if (powMax > 0f) parts.Add($"Potencia: {powOut:0.00}/{powMax:0.00} MW");
+            if (h2Cap > 0) parts.Add($"H2: {(h2Cur / h2Cap * 100.0):0}%");
+            if (o2Cap > 0) parts.Add($"O2: {(o2Cur / o2Cap * 100.0):0}%");
+            if (totalVents > 0) parts.Add($"Presurización: {pressurizedVents}/{totalVents} zonas OK");
+            parts.Add(damaged == 0 ? "Sin daños estructurales" : $"{damaged} bloques dañados");
+
+            return string.Join(" | ", parts);
+        }
+
+
+        private static string BuildDamageReport(MyCubeGrid grid)
+        {
+            var damagedList = new List<string>();
+            foreach (var b in grid.GetFatBlocks<MyCubeBlock>())
+            {
+                if (b.SlimBlock != null && !b.SlimBlock.IsFullIntegrity)
+                {
+                    var tb = b as IMyTerminalBlock;
+                    string name = !string.IsNullOrEmpty(tb?.CustomName) ? tb.CustomName : b.BlockDefinition.Id.SubtypeName;
+                    float hp = (b.SlimBlock.Integrity / b.SlimBlock.MaxIntegrity) * 100f;
+                    float missing = 100f - hp;
+                    string tag = b.IsFunctional ? $"daño {missing:0}%" : $"INOPERATIVO, {hp:0}% construido";
+                    damagedList.Add($"{name} ({tag})");
+                }
+            }
+            if (damagedList.Count == 0)
+                return "Todos los bloques funcionales están al 100% de integridad";
+
+            var shown = damagedList.Take(8);
+            string extra = damagedList.Count > 8 ? $" y {damagedList.Count - 8} más" : "";
+            return $"Bloques con daños o incompletos ({damagedList.Count}): {string.Join(", ", shown)}{extra}";
         }
 
         private static string InferPropertyType(string prop, string value)
@@ -230,15 +339,15 @@ namespace ClientPlugin
 
             if (oks.Count > 0 && errs.Count == 0)
             {
-                ShowChat($"Afirmativo, capitán: {string.Join(". ", oks)}.");
+                ShowChat($"Afirmativo, capitán. {string.Join(". ", oks)}. Sistemas en línea.");
             }
             else if (oks.Count > 0 && errs.Count > 0)
             {
-                ShowChat($"Parcialmente completado, capitán: {string.Join(". ", oks)}. Falló: {string.Join(". ", errs)}.");
+                ShowChat($"Parcialmente completado, capitán. {string.Join(". ", oks)}. No pude ejecutar: {string.Join(". ", errs)}.");
             }
             else if (errs.Count > 0)
             {
-                ShowChat($"Negativo, capitán: {string.Join(". ", errs)}.");
+                ShowChat($"Negativo, capitán. {string.Join(". ", errs)}. Revise los sistemas.");
             }
         }
 

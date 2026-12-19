@@ -19,12 +19,12 @@ namespace ClientPlugin
     {
         public const string Name = "SeAiController";
         private bool _ready;
-        private const string ModelPath = "/home/eduardo/Programas/SE-IA/models/qwen2.5-1.5b";
+        private const string ModelPath = "/home/eduardo/Programas/SE-IA/models/qwen2.5-3b";
         private const string DebugLog = "/home/eduardo/Programas/SE-IA/seai_debug.log";
         private const string PbName = "[AI_CTRL]";
         private const float SuitAntennaRange = 200f;
-        private const int MaxBlocksInContext = 30;
-        private const int MaxBatchSize = 20;
+        private const int MaxBlocksInContext = 500;
+        private const int MaxBatchSize = 50;
 
         private class Order { public string Text; public string TargetGrid; }
         private readonly ConcurrentQueue<Order> _inputQueue = new();
@@ -43,6 +43,14 @@ namespace ClientPlugin
         public void Init(object gameInstance)
         {
             Dbg("Init ejecutado");
+
+            if (Environment.GetEnvironmentVariable("SEAI_SELFTEST") == "1")
+            {
+                RunSelfTests();
+                Dbg("Self-test completado. Ver seai_selftest.txt");
+                return; // no cargar modelo en modo test
+            }
+
             try
             {
                 Dbg("Cargando modelo ONNX (modo manual con ONNX Runtime puro)...");
@@ -102,6 +110,7 @@ namespace ClientPlugin
             try
             {
                 PollStateFromLastPb();
+                CheckGridAlerts();
 
                 if (_inputQueue.TryDequeue(out var ord) && !_inferenceBusy)
                 {
@@ -116,7 +125,12 @@ namespace ClientPlugin
                     {
                         try
                         {
-                            // Una sola inferencia: el Planner decide acciones, consultas o NONE
+                            if (string.IsNullOrWhiteSpace(blocksList))
+                            {
+                                Dbg("[planner] contexto vacío, no se llama al LLM");
+                                _outputQueue.Enqueue(("No encontré bloques relevantes para esa orden, capitán.", gridName));
+                                return;
+                            }
                             string planJson = PlanActions(text, blocksList);
                             Dbg($"[planner] {planJson}");
                             _planQueue.Enqueue((planJson, text, gridName));
