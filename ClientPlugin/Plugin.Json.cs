@@ -337,7 +337,38 @@ namespace ClientPlugin
         {
             if (string.IsNullOrEmpty(value)) return value;
             var v = value.Trim().ToLowerInvariant();
+
+            // Nombres
             if (ColorMap.TryGetValue(v, out var mapped)) return mapped;
+
+            // Hex #RRGGBB o #RGB
+            if (v.StartsWith("#"))
+            {
+                var hex = v.Substring(1);
+                if (hex.Length == 3)
+                    hex = $"{hex[0]}{hex[0]}{hex[1]}{hex[1]}{hex[2]}{hex[2]}";
+                if (hex.Length == 6 && int.TryParse(hex, System.Globalization.NumberStyles.HexNumber, null, out var rgb))
+                {
+                    float r = ((rgb >> 16) & 0xFF) / 255f;
+                    float g = ((rgb >> 8) & 0xFF) / 255f;
+                    float b = (rgb & 0xFF) / 255f;
+                    return $"{r:0.##},{g:0.##},{b:0.##}";
+                }
+            }
+
+            // rgb(r,g,b) con 0-255
+            if (v.StartsWith("rgb(") && v.EndsWith(")"))
+            {
+                var inner = v.Substring(4, v.Length - 5).Split(',');
+                if (inner.Length == 3 &&
+                    float.TryParse(inner[0].Trim(), out var r) &&
+                    float.TryParse(inner[1].Trim(), out var g) &&
+                    float.TryParse(inner[2].Trim(), out var b))
+                {
+                    return $"{r / 255f:0.##},{g / 255f:0.##},{b / 255f:0.##}";
+                }
+            }
+
             return value;
         }
 

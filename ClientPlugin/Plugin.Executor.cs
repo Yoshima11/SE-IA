@@ -62,7 +62,7 @@ namespace ClientPlugin
                         }
                         else
                         {
-                            if (invokedGroup) break; // No permitir que el modelo añada bloques sueltos tras operar un grupo
+                            if (invokedGroup) break;
                             var block = FindBlockInGrid(grid, blockName);
                             if (block == null) { localFeedback.Add($"ERR|Bloque o grupo '{blockName}' no encontrado"); break; }
                             if (!ValidateInvoke(grid, blockName, method, out var err)) { localFeedback.Add($"ERR|{err}"); break; }
@@ -238,7 +238,6 @@ namespace ClientPlugin
             return string.Join(" | ", parts);
         }
 
-
         private static string BuildDamageReport(MyCubeGrid grid)
         {
             var damagedList = new List<string>();
@@ -353,6 +352,9 @@ namespace ClientPlugin
 
         private string AnswerQuery(string question, MyCubeGrid grid)
         {
+            var local = TryAnswerLocalQuery(question, grid);
+            if (local != null) return local;
+
             var lower = (question ?? "").ToLowerInvariant();
             if (lower.Contains("batería") || lower.Contains("bateria") || lower.Contains("battery"))
             {

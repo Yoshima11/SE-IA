@@ -39,6 +39,8 @@ namespace ClientPlugin
             "{\"action\":\"NONE\"}\n" +
             "Mappings: radio->Radius(0-160), intensidad->Intensity(0.5-10), parpadeo->BlinkIntervalSeconds(0-30), empuje->ThrustOverridePercentage(0-1), velocidad/velocity->Velocity(0-10), modo carga->ChargeMode(Auto|Recharge|Discharge), mostrar en hud->ShowOnHUD.\n" +
             "Examples:\n" +
+            "Blocks:\n- Focos NR1 [Group|2 blocks]\nOrder: pon los focos verdes\n" +
+            "[{\"action\":\"SET_PROPERTY\",\"block\":\"Focos NR1\",\"property\":\"Color\",\"type\":\"color\",\"value\":\"0,1,0\"}]\n" +
             "Blocks:\n- Luces [Group|4 blocks]\n- Interior Light [Light|ON]\nOrder: apaga el grupo Luces\n" +
             "[{\"action\":\"INVOKE\",\"block\":\"Luces\",\"method\":\"TurnOff\"}]\n" +
             "Blocks:\n- Interior Light [Light|OFF]\n- Interior Light 2 [Light|OFF]\nOrder: enciende todas las luces\n" +

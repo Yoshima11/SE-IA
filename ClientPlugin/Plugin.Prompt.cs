@@ -139,6 +139,14 @@ namespace ClientPlugin
             ["cyan"] = "0,1,1", ["cian"] = "0,1,1",
             ["magenta"] = "1,0,1",
             ["black"] = "0,0,0", ["negro"] = "0,0,0",
+            ["rosado"] = "1,0.75,0.8",
+            ["rosa"] = "1,0.75,0.8",
+            ["celeste"] = "0.5,0.75,1",
+            ["violeta"] = "0.5,0,0.5",
+            ["morado"] = "0.5,0,0.5",
+            ["naranja"] = "1,0.5,0",
+            ["marron"] = "0.6,0.4,0.2",
+            ["marrón"] = "0.6,0.4,0.2",
         };
 
         private static void Dbg(string msg)

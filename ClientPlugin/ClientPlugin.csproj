@@ -1,4 +1,5 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+﻿
+<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <RuntimeIdentifier>linux-x64</RuntimeIdentifier>
     <OutputType>Library</OutputType>
@@ -10,6 +11,7 @@
     <TargetFramework Condition="!$([MSBuild]::IsOSPlatform('Windows'))">net10.0</TargetFramework>
 
     <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
 
     <Configuration Condition=" '$(Configuration)' == '' ">Debug</Configuration>
     <Platform Condition=" '$(Platform)' == '' ">AnyCPU</Platform>
@@ -234,32 +236,12 @@
     </Reference>
   </ItemGroup>
 
-  <!-- NuGet packages: ONNX Runtime GPU (CUDA + CPU) + ROCm (MIGraphX) + tokenizer -->
+  <!-- NuGet packages: LLamaSharp + Backend Vulkan (GPU AMD/Nvidia) + CPU fallback -->
   <ItemGroup>
     <PackageReference Include="Lib.Harmony" Version="2.4.2" />
     <PackageReference Include="Mono.Cecil" Version="0.11.6" />
-    <PackageReference Include="Microsoft.ML.OnnxRuntime.Gpu" Version="1.24.1" />
-    <PackageReference Include="InferenceEngine.ROCm.Runtime.linux-x64" Version="1.24.1.66" />
-    <PackageReference Include="Tokenizers.HuggingFace" Version="2.23.1" />
-  </ItemGroup>
-
-  <!-- Native libs copied to ClientPlugin/native/ so Pulsar's source build picks them up -->
-  <Target Name="CopyNativeToSource" BeforeTargets="Build">
-    <ItemGroup>
-      <LinuxNative Include="$(NuGetPackageRoot)microsoft.ml.onnxruntime.gpu/1.24.1/runtimes/linux-x64/native/*.so" />
-      <WindowsNative Include="$(NuGetPackageRoot)microsoft.ml.onnxruntime.gpu/1.24.1/runtimes/win-x64/native/*.dll" />
-      <RocmNative Include="$(NuGetPackageRoot)inferenceengine.rocm.runtime.linux-x64/1.24.1.66/runtimes/linux-x64/native/*.so" />
-    </ItemGroup>
-    <Copy SourceFiles="@(LinuxNative)" DestinationFolder="$(MSBuildProjectDirectory)/native/linux-x64/" SkipUnchangedFiles="true" />
-    <Copy SourceFiles="@(WindowsNative)" DestinationFolder="$(MSBuildProjectDirectory)/native/win-x64/" SkipUnchangedFiles="true" />
-    <Copy SourceFiles="@(RocmNative)" DestinationFolder="$(MSBuildProjectDirectory)/native/linux-rocm-x64/" SkipUnchangedFiles="true" />
-  </Target>
-
-  <!-- Embed native libs as resources so they travel with plugin.dll -->
-  <ItemGroup>
-    <EmbeddedResource Include="native/linux-x64/*.so" />
-    <EmbeddedResource Include="native/win-x64/*.dll" />
-    <EmbeddedResource Include="native/linux-rocm-x64/*.so" />
+    <PackageReference Include="LLamaSharp" Version="0.30.0" />
+    <PackageReference Include="LLamaSharp.Backend.Vulkan" Version="0.30.0" />
   </ItemGroup>
 
   <Target Name="ValidateProps" BeforeTargets="PrepareForBuild">
@@ -295,7 +277,18 @@
           SourceFiles="$(TargetDir)$(TargetName).pdb" DestinationFiles="$(PluginDirectory)$(PathSeparator)plugin.pdb" />
     <Copy Condition="'$(PluginDirectory)' != '' And Exists('$(PluginDataFile)')"
           SourceFiles="$(PluginDataFile)" DestinationFiles="$(PluginDirectory)$(PathSeparator)plugin.xml" />
+
+    <!-- Copiar dependencias gestionadas y librerías nativas Vulkan/CPU de LLamaSharp -->
+    <ItemGroup>
+      <LlamaManaged Include="$(TargetDir)LLamaSharp*.dll" />
+      <LlamaNative Include="$(TargetDir)runtimes/linux-x64/native/**/*.so;$(TargetDir)*.so" />
+    </ItemGroup>
+    <Copy Condition="'$(PluginDirectory)' != '' And '@(LlamaManaged)' != ''"
+          SourceFiles="@(LlamaManaged)" DestinationFolder="$(PluginDirectory)" SkipUnchangedFiles="true" />
+    <Copy Condition="'$(PluginDirectory)' != '' And '@(LlamaNative)' != ''"
+          SourceFiles="@(LlamaNative)" DestinationFolder="$(PluginDirectory)" SkipUnchangedFiles="true" />
+
     <Message Condition="'$(PluginDirectory)' != ''" Importance="high"
-             Text="Deployed the $(TargetFramework) build to &quot;$(PluginDirectory)&quot;" />
+             Text="Deployed the $(TargetFramework) build + LLamaSharp Vulkan to &quot;$(PluginDirectory)&quot;" />
   </Target>
 </Project>

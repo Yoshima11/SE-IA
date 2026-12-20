@@ -11,10 +11,16 @@ namespace ClientPlugin
 {
     public partial class Plugin
     {
-        private const int MaxRelevantBlocks = 50;
+        private const int MaxRelevantBlocks = 250;
 
         private static readonly Dictionary<string, string[]> KeywordSynonyms = new()
         {
+            ["municion"] = new[] { "turret", "gatling", "missile", "rocket", "ammo", "cargo", "container" },
+            ["municiones"] = new[] { "turret", "gatling", "missile", "rocket", "ammo", "cargo", "container" },
+            ["placa"] = new[] { "cargo", "container", "steelplate", "inventory" },
+            ["placas"] = new[] { "cargo", "container", "steelplate", "inventory" },
+            ["hierro"] = new[] { "cargo", "container", "refinery", "ore" },
+            ["acero"] = new[] { "cargo", "container", "steelplate" },
             ["incompleto"] = new[] { "damage" },
             ["incompletos"] = new[] { "damage" },
             ["construido"] = new[] { "damage" },

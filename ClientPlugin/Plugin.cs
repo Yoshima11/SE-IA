@@ -19,7 +19,7 @@ namespace ClientPlugin
     {
         public const string Name = "SeAiController";
         private bool _ready;
-        private const string ModelPath = "/home/eduardo/Programas/SE-IA/models/qwen2.5-3b";
+        private const string ModelPath = "/home/eduardo/Programas/SE-IA/models/gguf";
         private const string DebugLog = "/home/eduardo/Programas/SE-IA/seai_debug.log";
         private const string PbName = "[AI_CTRL]";
         private const float SuitAntennaRange = 200f;
@@ -44,19 +44,12 @@ namespace ClientPlugin
         {
             Dbg("Init ejecutado");
 
-            if (Environment.GetEnvironmentVariable("SEAI_SELFTEST") == "1")
-            {
-                RunSelfTests();
-                Dbg("Self-test completado. Ver seai_selftest.txt");
-                return; // no cargar modelo en modo test
-            }
-
             try
             {
-                Dbg("Cargando modelo ONNX (modo manual con ONNX Runtime puro)...");
+                Dbg("Cargando modelo GGUF con LLamaSharp (Vulkan)...");
                 LoadModelManual();
                 _ready = true;
-                Dbg("Modelo y tokenizador cargados.");
+                Dbg("Modelo GGUF y contexto Vulkan cargados.");
             }
             catch (Exception ex) { Dbg("ERROR Init: " + ex); }
             TrySubscribeChat();
@@ -114,30 +107,46 @@ namespace ClientPlugin
 
                 if (_inputQueue.TryDequeue(out var ord) && !_inferenceBusy)
                 {
-                    _inferenceBusy = true;
                     var text = ord.Text;
                     var targetGrid = ord.TargetGrid;
                     var (pb, grid) = FindTarget(targetGrid);
-                    string blocksList = grid != null ? BuildBlocksList(grid, text) : "";
                     string gridName = grid?.DisplayName;
 
-                    Task.Run(() =>
+                    bool answeredLocally = false;
+                    if (grid != null)
                     {
-                        try
+                        string localAnswer = TryAnswerLocalQuery(text, grid);
+                        if (localAnswer != null)
                         {
-                            if (string.IsNullOrWhiteSpace(blocksList))
-                            {
-                                Dbg("[planner] contexto vacío, no se llama al LLM");
-                                _outputQueue.Enqueue(("No encontré bloques relevantes para esa orden, capitán.", gridName));
-                                return;
-                            }
-                            string planJson = PlanActions(text, blocksList);
-                            Dbg($"[planner] {planJson}");
-                            _planQueue.Enqueue((planJson, text, gridName));
+                            Dbg($"[planner] respuesta local: {localAnswer}");
+                            _outputQueue.Enqueue((localAnswer, gridName));
+                            answeredLocally = true;
                         }
-                        catch (Exception ex) { Dbg("ERROR task: " + ex); }
-                        finally { _inferenceBusy = false; }
-                    });
+                    }
+
+                    if (!answeredLocally)
+                    {
+                        _inferenceBusy = true;
+                        string blocksList = grid != null ? BuildBlocksList(grid, text) : "";
+
+                        Task.Run(() =>
+                        {
+                            try
+                            {
+                                if (string.IsNullOrWhiteSpace(blocksList))
+                                {
+                                    Dbg("[planner] contexto vacío, no se llama al LLM");
+                                    _outputQueue.Enqueue(("No encontré bloques relevantes para esa orden, capitán.", gridName));
+                                    return;
+                                }
+                                string planJson = PlanActions(text, blocksList);
+                                Dbg($"[planner] {planJson}");
+                                _planQueue.Enqueue((planJson, text, gridName));
+                            }
+                            catch (Exception ex) { Dbg("ERROR task: " + ex); }
+                            finally { _inferenceBusy = false; }
+                        });
+                    }
                 }
 
                 // Ejecutar los planes en el hilo principal del juego (thread-safe)
