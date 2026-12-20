@@ -1,194 +1,359 @@
-# Space Engineers Client Plugin Template
+# SE-IA — Space Engineers AI Controller
 
-[Server/Client version of the template](https://github.com/CometWorks/server-plugin-template)
+Plugin de cliente para **Space Engineers 1** que integra un **LLM local** (`qwen2.5-3b-instruct-q4_k_m.gguf`) para controlar naves, bases y bloques mediante órdenes en lenguaje natural escritas en el chat del juego.
 
-## Prerequisites
+La inferencia corre **dentro del proceso del juego** usando **LLamaSharp 0.30.0** con aceleración **Vulkan** (AMD/Intel) o **CUDA 12** (NVIDIA). El plugin se comunica con un **Bloque Programable (PB)** llamado `[AI_CTRL]` a través de su `CustomData`.
 
-- [Space Engineers](https://store.steampowered.com/app/244850/Space_Engineers/)
-- [Python 3.12](https://python.org) (requires 3.12 or newer)
-- [Pulsar](https://github.com/SpaceGT/Pulsar)
-- [.NET Framework 4.8.1 Developer Pack](https://dotnet.microsoft.com/en-us/download/dotnet-framework/net481) and
-  [.NET 10 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/10.0)
+## ✨ Características
 
-## Create your plugin project
+- **Control por chat**: escribe `ai <orden>` o `ia <orden>` en el chat del juego.
+- **Pipeline Router → Planner → Executor → PB**:
+  - **Router** determinista para preguntas de gas e inventario (sin LLM).
+  - **Planner** con LLM que devuelve un array JSON de acciones.
+  - **Executor** que valida contra la API del juego y envía comandos al PB.
+  - **PB** que ejecuta las acciones sobre los bloques de la malla.
+- **Soporte multi-bloque**: luces, thrusters, giros, pistones, rotores, puertas, conectores, trenes de aterrizaje, baterías, reactores, paneles solares, tanques de gas, temporizadores, torretas, taladros, soldadores, amoladoras.
+- **Órdenes compuestas**: "enciende las luces y pon los propulsores al máximo".
+- **Preguntas deterministas**: "¿cuánta batería queda?", "¿cuánto hidrógeno hay?", "¿cuántas placas de acero tengo?".
+- **Alertas proactivas**: batería baja, H2 bajo, fuga de O2, contenedor lleno.
+- **Reportes**: "estado de la nave", "bloques dañados o incompletos".
+- **Portable**: funciona en Linux AMD (Vulkan), Linux NVIDIA (CUDA), Windows AMD (Vulkan) y Windows NVIDIA (CUDA).
 
-1. Click on **Use this template** (top right corner on GitHub) and follow the wizard to create your repository
-2. Clone your repository to have a local working copy
-3. Run `setup.py`, enter the name of your plugin project in `CapitalizedWords` format
-4. Let `setup.py` auto-detect your install location or fill it in manually
-5. Open the solution in Visual Studio or Rider
-6. Make a test build
-7. Start Pulsar with `-sources`, add the repository as a development folder with the Sources button,
-   then test that the empty plugin can be enabled
-8. Replace the contents of this file with the description of your plugin
-9. Follow the TODO comments in the source code and implement your plugin
+## 📋 Requisitos
 
-In case of questions please feel free to ask the SE plugin developer community on the
-[Pulsar](https://discord.gg/z8ZczP2YZY) Discord server in their relevant text channels.
-They also have dedicated channels for plugin ideas, should you look for a new one.
+### Comunes
 
-_Good luck!_
+- **Space Engineers** (Steam, app 244850).
+- **Pulsar** v2.4.3 o superior: https://github.com/SpaceGT/Pulsar
+- **.NET 10 SDK**: https://dotnet.microsoft.com/en-us/download/dotnet/10.0
+- **Python 3.12+** (solo para `setup.py`).
+- **Modelo GGUF**: `qwen2.5-3b-instruct-q4_k_m.gguf` (~1.95 GB). Ver [Descarga del modelo](#descarga-del-modelo).
 
-## Remarks
+### Linux (Arch)
 
-### Plugin version
+- `vulkan-radeon` (AMD) o `nvidia-utils` (NVIDIA).
+- `vulkan-tools` para verificar con `vulkaninfo --summary`.
+- `libglvnd` (necesario para que Mesa Vulkan enumere dispositivos).
+- Para NVIDIA con CUDA: `cuda` y `cudnn` (opcional si usas Vulkan en NVIDIA).
 
-The plugin version lives in `Version.Build.props`, which **is** committed and imported by
-`Directory.Build.props`. Keeping the version separate from the local path overrides means it
-is shared by all contributors and stays under version control. Bump the version there.
+### Windows
 
-### Folder path overrides
+- **.NET Framework 4.8.1 Developer Pack** (para el target `net48`).
+- **.NET 10 SDK**.
+- Drivers Vulkan (AMD/Intel) o CUDA 12 (NVIDIA).
 
-`Directory.Build.props` **is** committed and declares the overridable folder paths with empty
-defaults:
+## 🚀 Despliegue paso a paso
 
-- `Bin64` — the folder containing `SpaceEngineers.exe`
-- `Pulsar` — the Pulsar folder the plugin is deployed into after each build, empty by default
-  (see [Deployment](#deployment))
-
-It optionally imports `Directory.Build.props.user` from the repository root, which is **not
-committed** (matched by `*.user` in `.gitignore`), so each contributor keeps their own local
-paths there.
-
-To override a path manually, copy the first `PropertyGroup` of `Directory.Build.props` into
-`Directory.Build.props.user`, wrapped into a top-level `<Project>` element, and fill in your
-paths. `setup.py` writes that file for you with the auto-detected install location, creating
-it if needed and keeping any other overrides already in it.
-
-Leaving `Bin64` empty (or having no `Directory.Build.props.user` at all) falls back to the
-auto-detection in `Directory.Build.props`, which reads the Steam registry keys on Windows and
-the usual Steam locations on Linux, then resolves the game through Steam's `libraryfolders.vdf`,
-so installs on a secondary Steam library are found as well. The build fails with a clear message
-if `Bin64` cannot be resolved.
-
-`Pulsar` is never auto-detected. Leaving it empty turns off deployment.
-
-### Deployment
-
-Builds don't deploy anything by default. Load your working copy through a Pulsar development
-folder instead (start Pulsar with `-sources`, then use the Sources button), which compiles the
-plugin from source when the game starts.
-
-A deployed DLL shows up in Pulsar as a separate local plugin. If you later disable the development
-folder, that stale copy can still be enabled and shadow the published version of your plugin.
-
-To deploy anyway, set `Pulsar` in `Directory.Build.props.user`, for example to
-`$(APPDATA)\Pulsar` on Windows or `$(HOME)/.config/Pulsar` on Linux, or pass it to a single build
-with `dotnet build -p:Pulsar=...`. Each successful build then copies itself into Pulsar's `Local`
-plugin folder:
-
-| Build     | Deployed to                                    |
-|-----------|------------------------------------------------|
-| `net48`   | `<Pulsar>/Legacy/Local/<PluginName>/`          |
-| `net10.0` | `<Pulsar>/Interim/Local/<PluginName>/`         |
-
-The DLL is copied as `plugin.dll`, its symbols as `plugin.pdb` and the PluginHub registration
-XML from the repository root as `plugin.xml`, so Pulsar shows the plugin under its friendly name
-and honours the runtime and platform restrictions declared there.
-
-`Interim` is the Pulsar executable running Space Engineers 1 on .NET 10. It falls back to the
-`Legacy` data folder when `<Pulsar>/Interim` does not exist, and so does the deployment.
-(`<Pulsar>/Modern` belongs to Space Engineers 2 and is never a deployment target here.)
-
-### Plugin configuration
-
-You can have a nice configuration dialog with little effort in the game client.
-Customize the `Config` class in the `ClientPlugin` project, just follow the examples.
-It supports many different data types, including key binding. Once you have more
-options than can fit on the screen the dialog will have a vertical scrollbar.
-
-![Example config dialog](Docs/ConfigDialogExample.png "Example config dialog")
-
-A new option may need a different default on a new deployment than on an existing one, for
-example to turn a feature on only for new users. `ConfigStorage.IsNewDeployment` tells them
-apart: it is `true` if the config file did not exist yet when the config was loaded, and it
-keeps that value after the first save writes the file. Use it as the option's default:
-
-```csharp
-private bool newOption = ConfigStorage.IsNewDeployment;
-```
-
-A config file written before the option existed has no value for it, so the option keeps that
-default, `false` in this case. A config file that exists but can't be read counts as an existing
-deployment too.
-
-### Debugging
-
-- Always use a debug build if you want to set breakpoints and see variable values.
-- A debug build defines `DEBUG`, so you can add conditional code in `#if DEBUG` blocks.
-- While debugging a specific target unload the other two. It prevents the IDE to be confused.
-- If breakpoints do not "stick" or do not work, then make sure that:
-  - Other projects are unloaded, only the debugged one and Shared are loaded.
-  - Debugger is attached to the running process.
-  - You are debugging the code which is running (no code changes made since the build).
-
-### Building and debugging on .NET 10
-
-- Start the game with the `Interim.exe` Pulsar executable with the `-sources` command line option.
-- Click on the Sources button in Pulsar's dialog, then set up a development folder for your plugin.
-- Make sure to fill in the PluginHub registration XML (`YourPluginName.xml` in this repo) and load that as well.
-- Select `Debug` mode and run `Interim.exe`, then attach the debugger. That should allow debugging your plugin.
-- Select `Release` mode to test exactly how Pulsar will build and run your plugin on the player's machine.
-- The registered development folder shows up as a plugin you can select in the plugin list and save into a profile.
-
-#### Separate .NET 10 DLL build and deployment
-
-- Build your plugin for both `net10.0` and `net48`, which happens by default on Windows.
-- Make a copy of the `Legacy` folder as `Interim`, it will have a separate set of everything
-  (profiles, `Local` dir). With `Pulsar` set, the build deploys the two target frameworks side by side.
-- Now you can start `Interim.exe` with debugging and debug the binary build of your plugin as usual.
-
-### Accessing internal, protected and private members in game code
-
-Enable the Krafs publicizer to significantly reduce the amount of reflections you need to write.
-
-This can be done by systematically uncommenting the code sections marked with "Uncomment to enable publicizer support".
-Make sure not to miss any of those. List the game assemblies you need to publicize in `GameAssembliesToPublicize.cs`.
-In case of problems read about the [Krafs Publicizer](https://github.com/krafs/Publicizer) or reach out on the [Pulsar](https://discord.gg/z8ZczP2YZY) Discord server.
-
-### AI assisted plugin development
-
-Please consider using [CometWorks/skills](https://github.com/CometWorks/skills) for better outcomes.
-
-## Modelo de IA
-
-El modelo Qwen2.5-1.5B ONNX no se incluye en el repositorio por su tamaño.
-Descargalo con:
+### 1. Clonar el repositorio
 
 ```bash
-./download_models.sh
+git clone <tu-repo> ~/Programas/SE-IA
+cd ~/Programas/SE-IA
+2. Ejecutar setup.py (solo la primera vez)
+bash
+python setup.py
 ```
 
-### Troubleshooting
+Introduce el nombre del plugin en formato CapitalizedWords (por ejemplo SeAiController).
 
-- If the IDE looks confused, then restarting it and the debugged game usually works.
-- If the restart did not work, then try to delete caches used by your IDE and restart.
-- If your build cannot deploy (just runs in a loop), then something locks the DLL file.
-- Look for running game processes (maybe stuck running in the background) and kill them.
+Deja que auto-detecte la instalación de Space Engineers o introduce la ruta manualmente.
 
-### Release
+El script crea Directory.Build.props.user con las rutas Bin64 y Pulsar.
 
-- Always make your final release from a RELEASE build. (More optimized, removes debug code.)
-- Always test your RELEASE build before publishing. Sometimes it behaves differently.
-- In case of client plugins the Pulsar compiles your code, watch out for differences.
+Si setup.py no detecta tu instalación, edita Directory.Build.props.user manualmente:
 
-### Communication
+xml
+<Project>
+  <PropertyGroup>
+    <Bin64>/ruta/a/SpaceEngineers/Bin64</Bin64>
+    <Pulsar>/ruta/a/SpaceEngineers/Pulsar</Pulsar>
+  </PropertyGroup>
+</Project>
+3. Descargar el modelo GGUF
+Crea la carpeta models/gguf/ y descarga el modelo:
 
-- In your documentation always include how players or server admins should report bugs.
-- Try to be reachable and respond on a timely manner over your communication channels.
-- Be open for constructive critics.
+bash
+mkdir -p models/gguf
+cd models/gguf
+Descarga qwen2.5-3b-instruct-q4_k_m.gguf desde Hugging Face (repo Qwen/Qwen2.5-3B-Instruct-GGUF):
 
-### Abandoning your project
+bash
+# Opción A: con huggingface_hub (recomendado)
+python -m venv .venv-hf
+source .venv-hf/bin/activate
+pip install -U "huggingface_hub[cli]"
+hf download Qwen/Qwen2.5-3B-Instruct-GGUF qwen2.5-3b-instruct-q4_k_m.gguf --local-dir .
+deactivate
+cd ../..
+bash
+# Opción B: con curl
+curl -L -C - -o models/gguf/qwen2.5-3b-instruct-q4_k_m.gguf \
+  https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf
+El modelo ocupa ~1.95 GB. Si tu GPU tiene poca VRAM (<8 GB), considera qwen2.5-1.5b-instruct-q4_k_m.gguf (~1 GB) o qwen2.5-0.5b-instruct-q4_k_m.gguf (~400 MB).
 
-- Always consider finding a new maintainer, ask around at least once.
-- If you ever abandon the project, then make it clear on its GitHub page.
-- Abandoned projects should be made hidden on PluginHub.
-- Keep the code available on GitHub, so it can be forked and continued by others.
+Nota: el download_models.sh del repo descarga el modelo ONNX de Qwen2.5-1.5B (legacy, no usado por la versión actual con LLamaSharp). Para el GGUF, usa los comandos de arriba o actualiza el script.
 
-### Notas
+4. Compilar el plugin
+bash
+dotnet build
+Esto:
 
-- **`curl -C -`** permite reanudar descargas interrumpidas (útil con el archivo de 937 MB).
-- **`--retry 3`** reintenta si falla la red.
-- **Idempotencia:** si ya tenés los archivos y coinciden con el checksum, no los vuelve a bajar.
-- **`sha256sum -c`** verifica todos los archivos al final; si alguno falla, el script termina con error.
-- Si cambiás el tag o el repo, actualizá `REPO` y `TAG` en el script.
+Restaura los paquetes NuGet (LLamaSharp, LLamaSharp.Backend.Vulkan, LLamaSharp.Backend.Cuda12).
+
+Compila el plugin para net10.0 (Linux) o net48;net10.0 (Windows).
+
+Ejecuta el target DeployPlugin que copia al Pulsar/Legacy/Local/SeAiController/:
+
+plugin.dll, plugin.pdb, plugin.xml
+
+LLamaSharp*.dll
+
+runtimes/linux-x64/native/vulkan/*.so
+
+runtimes/linux-x64/native/cuda12/*.so
+
+runtimes/win-x64/native/vulkan/*.dll
+
+runtimes/win-x64/native/cuda12/*.dll
+
+models/gguf/*.gguf
+
+5. Configurar Steam para lanzar Pulsar
+En Steam, clic derecho en Space Engineers → Propiedades → Opciones de lanzamiento:
+
+Linux (nativo, sin Proton):
+
+bash
+/mnt/sdc2/SteamLibrary/steamapps/common/SpaceEngineers/Pulsar/Interim.bin %command%
+Ajusta la ruta a tu instalación. En Windows sería C:\...\SpaceEngineers\Pulsar\Interim.exe %command%.
+
+Importante: desactiva Proton en la pestaña Compatibilidad de las propiedades del juego. Pulsar en Linux corre nativo y Proton corrompe el entorno de .NET.
+
+Nota: el launch_pulsar.sh del repo incluía LD_LIBRARY_PATH=/usr/local/lib/llama-vulkan como workaround de la época ONNX. Con la portabilización actual (librerías en runtimes/linux-x64/native/vulkan/ del plugin), ese workaround ya no es necesario. Puedes lanzar Pulsar directamente con la opción de lanzamiento de arriba o simplificar el script.
+
+6. Verificar que Pulsar carga el plugin
+Lanza Space Engineers. Revisa el log de Pulsar:
+
+bash
+tail -n 30 /mnt/sdc2/.../SpaceEngineers/Pulsar/Legacy/info.log
+Busca:
+
+text
+Enabled Plugins: SeAiController
+Initializing 3 plugins
+Y revisa el log del plugin:
+
+bash
+cat /mnt/sdc2/.../SpaceEngineers/Pulsar/Legacy/Local/SeAiController/seai_debug.log
+Busca:
+
+text
+Init ejecutado
+Cargando modelo GGUF con LLamaSharp (Vulkan/CUDA)...
+ggml_vulkan: Found 1 Vulkan devices:
+ggml_vulkan: 0 = AMD Radeon RX 9060 XT (RADV GFX1200) ...
+llama_model_load_from_file_impl: using device Vulkan0 ...
+load_tensors: offloaded 37/37 layers to GPU
+Modelo GGUF y contexto cargados.
+Si ves Device[0]: Intel CPU en lugar de tu GPU, revisa la sección Troubleshooting.
+
+7. Crear el Bloque Programable [AI_CTRL]
+En el juego:
+
+Coloca un Bloque Programable en la nave o base que quieras controlar.
+
+Renómbralo exactamente a [AI_CTRL] (con corchetes, sin espacios extra).
+
+Abre su editor y pega el script de ProgramableBlock/script.cs.
+
+Pulsa Recompilar. No debe haber errores.
+
+Cierra el editor.
+
+El PB debe estar en la misma malla que los bloques que quieres controlar. El script filtra por block.CubeGrid == Me.CubeGrid.
+
+Importante: el editor del PB de Space Engineers envuelve automáticamente el código en public class Program : MyGridProgram. Por eso el script no debe incluir using ni public class Program al principio. Empieza directamente con private string _last = "";.
+
+8. Probar el pipeline
+En el chat del juego, escribe:
+
+text
+ai enciende el foco
+ai apaga todas las luces
+ai pon el foco en rojo
+ai cuánta batería queda?
+ai estado de la nave
+Revisa seai_debug.log para ver:
+
+text
+Orden: "enciende el foco" @(auto)
+[planner] [{"action":"INVOKE","block":"Foco Principal","method":"TurnOn"}]
+Enviado (1) a 'Base': INVOKE|Foco Principal|TurnOn
+RES recibido: RES|OK|Foco Principal: encendido;
+Y en el chat del juego deberías ver:
+
+text
+SeAI: Afirmativo, capitán. Foco Principal: encendido. Sistemas en línea.
+🔧 Script del PB [AI_CTRL]
+El script completo está en ProgramableBlock/script.cs. Los puntos clave:
+
+Comandos soportados: STOP, LIGHTS, THRUST, GYRO, ACTIVATE, INVOKE, SET_PROP, GET_PROP, LIST_PROPS.
+
+InvokeOnSingleBlock: switch para métodos específicos (StartCountdown, Connect, OpenDoor, Extend, Attach, Lock, TurnOn, etc.) + fallback block.GetActionWithName(method) + block.ApplyAction(method).
+
+SetPropertyOnSingleBlock: TrySetInterfaceProperty (interfaces específicas: luces, thrusters, pistones, rotores, puertas, conectores, trenes, tanques, baterías) + fallback genérico block.GetProperty(propId).
+
+HandleGetProperty: TryGetInterfaceProperty + fallback GetProperty.
+
+Rotor: Angle se aplica con rotor.RotateToAngle(dir, Math.Abs(a), 5f) (firma MyRotationDirection, float, float). Torque y BrakingTorque se asignan directamente.
+
+Puerta: GET_PROP de Open usa DoorStatus.Open || DoorStatus.Opening en lugar de door.Open (obsoleto).
+
+🧪 Pruebas
+Pruebas con el juego
+Usa los prompts de la sección Probar el pipeline y revisa seai_debug.log.
+
+Pruebas de propiedades y métodos
+Orden	Comando esperado	Respuesta esperada
+ai enciende el foco	INVOKE|Foco Principal|TurnOn	OK|Foco Principal: encendido
+ai pon el foco en rojo	SET_PROP|Foco Principal|Color|color|1,0,0	OK|Foco Principal.Color = 1,0,0
+ai sube la intensidad del foco a 6	SET_PROP|Foco Principal|Intensity|float|6	OK|Foco Principal.Intensity = 6
+ai pon la velocidad de los pistones en 5	SET_PROP|Pistón|Velocity|float|5	OK|Pistón.Velocity = 5
+ai extiende los pistones	INVOKE|Pistón|Extend	OK|Pistón: extendiendo
+ai bloquea el rotor	SET_PROP|Rotor|RotorLock|bool|true	OK|Rotor.RotorLock = True
+ai gira el rotor a 90 grados	SET_PROP|Rotor|Angle|float|90	OK|Rotor.RotateToAngle = 90
+ai abre la puerta	INVOKE|Puerta|OpenDoor	OK|Puerta: puerta abierta
+ai conecta el conector	INVOKE|Conector|Connect	OK|Conector: conectado
+ai bloquea el tren de aterrizaje	INVOKE|Tren|Lock	OK|Tren: tren bloqueado
+ai pon la batería en recarga	SET_PROP|Battery|ChargeMode|enum|Recharge	OK|Battery.ChargeMode = Recharge
+ai cuánta batería queda?	(determinista)	Battery: 87.3/100.0 MWh (87%)
+ai cuánto hidrógeno hay?	(determinista)	Hidrógeno: 62% de capacidad total
+ai cuántas placas de acero tengo?	(determinista)	SteelPlate: 1500 (Contenedor A: 1000, Contenedor B: 500)
+ai estado de la nave	REPORT_STATUS	Baterías: 87% ... Potencia: 0.50/1.00 MW ...
+🐛 Troubleshooting
+El modelo carga en CPU en lugar de GPU
+Verifica Vulkan en el sistema:
+
+bash
+vulkaninfo --summary | grep -A5 "Devices"
+Debes ver tu GPU (AMD Radeon, NVIDIA, etc.). Si no aparece, instala libglvnd, vulkan-radeon (AMD) o nvidia-utils (NVIDIA), y vulkan-tools.
+
+Verifica que las librerías de NuGet se copiaron al plugin:
+
+bash
+ls /mnt/sdc2/.../Pulsar/Legacy/Local/SeAiController/runtimes/linux-x64/native/vulkan/
+Debes ver libllama.so, libggml-vulkan.so, libggml-base.so, libggml-cpu.so, libggml.so.
+
+Verifica que libllama.so tiene Vulkan compilado:
+
+bash
+strings .../vulkan/libllama.so | grep -i vulkan | head
+Si no aparece nada, estás usando una libllama.so sin Vulkan (por ejemplo, la de /usr/local/lib/llama-vulkan/ si la copiaste de una versión antigua).
+
+Activa el log callback en Plugin.Inference.cs:
+
+csharp
+NativeLibraryConfig.All
+    .WithSearchDirectory(libDir)
+    .WithLibrary(libName, llamaPath)
+    .WithLogCallback((level, message) =>
+    {
+        if (level >= LLamaLogLevel.Info)
+            Dbg($"[llama {level}] {message.TrimEnd('\n')}");
+    });
+Busca ggml_vulkan: Found 1 Vulkan devices en el log.
+
+El plugin no carga en Pulsar
+Revisa Pulsar/Legacy/info.log buscando Enabled Plugins: SeAiController y errores de compilación.
+
+Si ves CS0234: 'ML' does not exist, falta <NuGetReferences> en SeAiController.xml.
+
+Si ves InvalidOperationException: There is an error in XML document, el XML tiene un esquema incorrecto. Debe empezar con <PluginData xmlns:xsd=... xmlns:xsi=... xsi:type="GitHubPlugin">.
+
+Si ves errores de versión de LLamaSharp, verifica que SeAiController.xml pide 0.30.0 (no 0.21.0).
+
+El PB no responde
+Verifica que el PB se llama exactamente [AI_CTRL] (con corchetes).
+
+Verifica que el PB está en la misma malla que estás pilotando o a menos de 200 m.
+
+Revisa el Echo del PB en su terminal. Debe mostrar OK: ... o ERR: ....
+
+Revisa seai_debug.log buscando Enviado (N) a '...': ... y RES recibido: ....
+
+El LLM genera JSON inválido
+Baja el modelo a uno más pequeño (qwen2.5-1.5b-instruct-q4_k_m.gguf o qwen2.5-0.5b-instruct-q4_k_m.gguf).
+
+Revisa [planner] en seai_debug.log para ver el JSON generado.
+
+Ajusta el prompt del Planner en Plugin.Planner.cs con más ejemplos few-shot.
+
+📦 Portabilidad
+El plugin es autocontenido: lleva sus librerías nativas Vulkan/CUDA y el modelo GGUF en su propia carpeta. Para portarlo a otra PC:
+
+Copia el repo (o solo ClientPlugin/, ProgramableBlock/script.cs, models/gguf/*.gguf, SeAiController.xml, Directory.Build.props.user con las rutas de la nueva PC).
+
+dotnet build en la nueva PC. El target DeployPlugin copia todo al Pulsar/Legacy/Local/SeAiController/ de la nueva PC.
+
+Lanza el juego. El plugin encontrará el modelo y las librerías en su propia carpeta, sin necesidad de /usr/local/lib/llama-vulkan/ ni sudo.
+
+Windows
+El mismo dotnet build (con TargetFrameworks que incluye net48 y net10.0) despliega plugin.dll, las .dll de Vulkan/CUDA y el modelo. El plugin usa win-x64 en lugar de linux-x64 automáticamente. Requiere .NET Framework 4.8.1 Developer Pack y .NET 10 SDK.
+
+NVIDIA
+El paquete LLamaSharp.Backend.Cuda12 añade ~200 MB al deploy (los .dll de CUDA). LLamaSharp elige CUDA sobre Vulkan si detecta una GPU NVIDIA con CUDA disponible. Si solo quieres Vulkan (AMD/Intel), puedes quitar ese paquete del .csproj y el bloque Cuda* del target DeployPlugin.
+
+🗺️ Roadmap
+□ Producción: PRODUCE (ensamblador/refinería) con MyDefinitionId.
+□ Inventario: MOVE_ITEMS con IMyInventory.TransferItemTo.
+□ Narrator integrado en el flujo para respuestas más variadas.
+□ Auto-detección de GPU para elegir CUDA o Vulkan explícitamente.
+□ Configuración de modelo/ruta desde el diálogo de configuración del plugin (usar Config.cs).
+□ Pruebas en Windows y NVIDIA.
+□ Limpiar restos ONNX (native/, native_rocm/, models/qwen2.5-1.5b/, models/qwen2.5-3b/).
+□ Actualizar download_models.sh para el GGUF o eliminarlo.
+□ Alinear SeAiController.xml a LLamaSharp 0.30.0 + Cuda12.
+□ Corregir namespace de SettingsGenerator.cs a ClientPlugin.
+📄 Licencia
+Ver LICENSE.
+
+🐛 Reportar bugs
+Abre un issue en GitHub con:
+
+Versión de Space Engineers y Pulsar.
+
+SO y GPU (vulkaninfo --summary o nvidia-smi).
+
+Contenido de seai_debug.log (últimas 100 líneas).
+
+Contenido de Pulsar/Legacy/info.log (últimas 50 líneas).
+
+Orden exacta que escribiste en el chat.
+
+text
+
+### 📌 Resumen de cambios en la documentación
+
+| Sección | Cambio |
+|---|---|
+| Objetivo | Actualizado a LLamaSharp + GGUF + Vulkan/CUDA |
+| Arquitectura | Pipeline Router → Planner → Executor → PB con `TryAnswerLocalQuery`, `BuildBlocksList`, `SendBatchToPb` |
+| Componentes | Añadidos `Plugin.Inventory.cs`, `Plugin.Alerts.cs`, `Plugin.Narrator.cs`; descrito `Plugin.Inference.cs` con LLamaSharp |
+| Entorno | Añadida GPU AMD RX 9060 XT, Vulkan, modelo GGUF 3B |
+| Estructura | Incluye `ProgramableBlock/script.cs`, `models/gguf/`, `download_models.sh`, `launch_pulsar.sh` |
+| Archivos modificados | Tabla actualizada con todos los archivos del `tree` |
+| Script del PB | Descripción del enfoque híbrido (interfaces + fallback) y correcciones de rotor/puerta |
+| Estado actual | GPU funcionando, PB respondiendo; pendientes listados |
+| README | Paso a paso completo: clonar, `setup.py`, descargar GGUF, `dotnet build`, opciones de Steam, verificar Pulsar, crear PB, probar |
+| Troubleshooting | Añadido caso de `SeAiController.xml` con versión incorrecta de LLamaSharp |
+| Portabilidad | Sección con Linux/Windows/NVIDIA |
+| Roadmap | Añadidos pendientes de limpieza ONNX, `download_models.sh`, `SeAiController.xml`, `SettingsGenerator.cs` |
+
+### 🔧 Correcciones que debes hacer en el repo
+
+1. **`SeAiController.xml`**: cambiar `LLamaSharp` y `LLamaSharp.Backend.Vulkan` a `0.30.0`, y añadir `LLamaSharp.Backend.Cuda12` 0.30.0.
+2. **`SettingsGenerator.cs`**: cambiar `namespace SeAiController` a `namespace ClientPlugin` o borrar el archivo.
+3. **Borrar** `ClientPlugin/native/`, `ClientPlugin/native_rocm/`, `models/qwen2.5-1.5b/`, `models/qwen2.5-3b/` (restos ONNX).
+4. **Actualizar o eliminar `download_models.sh`**: descarga el ONNX 1.5B, no el GGUF. O lo actualizas para el GGUF o lo eliminas y documentas la descarga manual en el README.
+5. **Simplificar `launch_pulsar.sh`**: quitar `LD_LIBRARY_PATH=/usr/local/lib/llama-vulkan` (ya no es necesario).
+6. **Añadir `info.log` a `.gitignore`** (es un log de Pulsar, no debería versionarse).

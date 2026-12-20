@@ -18,9 +18,17 @@ namespace ClientPlugin
     public partial class Plugin : IPlugin
     {
         public const string Name = "SeAiController";
+
+        private static readonly string PluginDir =
+            Path.GetDirectoryName(typeof(Plugin).Assembly.Location) ?? ".";
+
+        private static readonly string ModelPath =
+            Path.Combine(PluginDir, "models", "gguf");
+
+        private static readonly string DebugLog =
+            Path.Combine(PluginDir, "seai_debug.log");
+
         private bool _ready;
-        private const string ModelPath = "/home/eduardo/Programas/SE-IA/models/gguf";
-        private const string DebugLog = "/home/eduardo/Programas/SE-IA/seai_debug.log";
         private const string PbName = "[AI_CTRL]";
         private const float SuitAntennaRange = 200f;
         private const int MaxBlocksInContext = 500;
@@ -43,13 +51,15 @@ namespace ClientPlugin
         public void Init(object gameInstance)
         {
             Dbg("Init ejecutado");
+            Dbg($"PluginDir: {PluginDir}");
+            Dbg($"ModelPath: {ModelPath}");
 
             try
             {
-                Dbg("Cargando modelo GGUF con LLamaSharp (Vulkan)...");
+                Dbg("Cargando modelo GGUF con LLamaSharp (Vulkan/CUDA)...");
                 LoadModelManual();
                 _ready = true;
-                Dbg("Modelo GGUF y contexto Vulkan cargados.");
+                Dbg("Modelo GGUF y contexto cargados.");
             }
             catch (Exception ex) { Dbg("ERROR Init: " + ex); }
             TrySubscribeChat();
@@ -149,7 +159,6 @@ namespace ClientPlugin
                     }
                 }
 
-                // Ejecutar los planes en el hilo principal del juego (thread-safe)
                 while (_planQueue.TryDequeue(out var plan))
                 {
                     var (_, grid) = FindTarget(plan.targetGrid);
@@ -161,10 +170,7 @@ namespace ClientPlugin
 
                     var immediateResults = ExecutePlan(plan.planJson, grid, out bool sentToPb);
                     if (!sentToPb && immediateResults.Count > 0)
-                    {
-                        // Si solo fueron consultas locales (QUERY, LIST_BLOCKS, NONE) o errores previos, responder ya
                         FormatAndShowResponse(immediateResults);
-                    }
                 }
 
                 while (_outputQueue.TryDequeue(out var result))

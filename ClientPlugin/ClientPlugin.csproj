@@ -1,5 +1,4 @@
-﻿
-<Project Sdk="Microsoft.NET.Sdk">
+﻿<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <RuntimeIdentifier>linux-x64</RuntimeIdentifier>
     <OutputType>Library</OutputType>
@@ -236,12 +235,13 @@
     </Reference>
   </ItemGroup>
 
-  <!-- NuGet packages: LLamaSharp + Backend Vulkan (GPU AMD/Nvidia) + CPU fallback -->
+  <!-- NuGet: LLamaSharp + Vulkan (AMD) + CUDA12 (NVIDIA) -->
   <ItemGroup>
     <PackageReference Include="Lib.Harmony" Version="2.4.2" />
     <PackageReference Include="Mono.Cecil" Version="0.11.6" />
     <PackageReference Include="LLamaSharp" Version="0.30.0" />
     <PackageReference Include="LLamaSharp.Backend.Vulkan" Version="0.30.0" />
+    <PackageReference Include="LLamaSharp.Backend.Cuda12" Version="0.30.0" />
   </ItemGroup>
 
   <Target Name="ValidateProps" BeforeTargets="PrepareForBuild">
@@ -278,17 +278,51 @@
     <Copy Condition="'$(PluginDirectory)' != '' And Exists('$(PluginDataFile)')"
           SourceFiles="$(PluginDataFile)" DestinationFiles="$(PluginDirectory)$(PathSeparator)plugin.xml" />
 
-    <!-- Copiar dependencias gestionadas y librerías nativas Vulkan/CPU de LLamaSharp -->
+    <!-- Copiar dependencias gestionadas de LLamaSharp -->
     <ItemGroup>
       <LlamaManaged Include="$(TargetDir)LLamaSharp*.dll" />
-      <LlamaNative Include="$(TargetDir)runtimes/linux-x64/native/**/*.so;$(TargetDir)*.so" />
     </ItemGroup>
     <Copy Condition="'$(PluginDirectory)' != '' And '@(LlamaManaged)' != ''"
           SourceFiles="@(LlamaManaged)" DestinationFolder="$(PluginDirectory)" SkipUnchangedFiles="true" />
-    <Copy Condition="'$(PluginDirectory)' != '' And '@(LlamaNative)' != ''"
-          SourceFiles="@(LlamaNative)" DestinationFolder="$(PluginDirectory)" SkipUnchangedFiles="true" />
+
+    <!-- Copiar librerías nativas Vulkan (Linux + Windows) -->
+    <ItemGroup>
+      <VulkanLinux Include="$(TargetDir)runtimes/linux-x64/native/vulkan/*.so" />
+      <VulkanWindows Include="$(TargetDir)runtimes/win-x64/native/vulkan/*.dll" />
+    </ItemGroup>
+    <Copy Condition="'$(PluginDirectory)' != '' And '@(VulkanLinux)' != ''"
+          SourceFiles="@(VulkanLinux)"
+          DestinationFolder="$(PluginDirectory)runtimes/linux-x64/native/vulkan/"
+          SkipUnchangedFiles="true" />
+    <Copy Condition="'$(PluginDirectory)' != '' And '@(VulkanWindows)' != ''"
+          SourceFiles="@(VulkanWindows)"
+          DestinationFolder="$(PluginDirectory)runtimes/win-x64/native/vulkan/"
+          SkipUnchangedFiles="true" />
+
+    <!-- Copiar librerías nativas CUDA12 (Linux + Windows) -->
+    <ItemGroup>
+      <CudaLinux Include="$(TargetDir)runtimes/linux-x64/native/cuda12/*.so" />
+      <CudaWindows Include="$(TargetDir)runtimes/win-x64/native/cuda12/*.dll" />
+    </ItemGroup>
+    <Copy Condition="'$(PluginDirectory)' != '' And '@(CudaLinux)' != ''"
+          SourceFiles="@(CudaLinux)"
+          DestinationFolder="$(PluginDirectory)runtimes/linux-x64/native/cuda12/"
+          SkipUnchangedFiles="true" />
+    <Copy Condition="'$(PluginDirectory)' != '' And '@(CudaWindows)' != ''"
+          SourceFiles="@(CudaWindows)"
+          DestinationFolder="$(PluginDirectory)runtimes/win-x64/native/cuda12/"
+          SkipUnchangedFiles="true" />
+
+    <!-- Copiar modelo GGUF si está en el repo -->
+    <ItemGroup>
+      <ModelFiles Include="$(RepoRoot)models/gguf/*.gguf" />
+    </ItemGroup>
+    <Copy Condition="'$(PluginDirectory)' != '' And '@(ModelFiles)' != ''"
+          SourceFiles="@(ModelFiles)"
+          DestinationFolder="$(PluginDirectory)models/gguf/"
+          SkipUnchangedFiles="true" />
 
     <Message Condition="'$(PluginDirectory)' != ''" Importance="high"
-             Text="Deployed the $(TargetFramework) build + LLamaSharp Vulkan to &quot;$(PluginDirectory)&quot;" />
+             Text="Deployed plugin + LLamaSharp + native libs to &quot;$(PluginDirectory)&quot;" />
   </Target>
 </Project>

@@ -1,4 +1,3 @@
-
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -45,7 +44,98 @@ namespace ClientPlugin
             if (string.IsNullOrEmpty(ggufFile) || !File.Exists(ggufFile))
                 throw new FileNotFoundException($"No se encontró ningún archivo .gguf en '{ModelPath}'");
 
-            // Limpiar capas de Steam y forzar el driver Vulkan RADV nativo de Arch Linux
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+                ConfigureLinuxVulkan();
+
+            var pluginDir = Path.GetDirectoryName(typeof(Plugin).Assembly.Location) ?? ".";
+            var rid = RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "win-x64" : "linux-x64";
+            var nativeRoot = Path.Combine(pluginDir, "runtimes", rid, "native");
+            var vulkanDir = Path.Combine(nativeRoot, "vulkan");
+            var cudaDir = Path.Combine(nativeRoot, "cuda12");
+
+            var searchDirs = new List<string>();
+            if (Directory.Exists(vulkanDir)) searchDirs.Add(vulkanDir);
+            if (Directory.Exists(cudaDir)) searchDirs.Add(cudaDir);
+            searchDirs.Add(nativeRoot);
+            searchDirs.Add(pluginDir);
+
+            var searchArray = searchDirs.ToArray();
+            Dbg("Directorios de búsqueda nativa: " + string.Join(", ", searchArray));
+
+            var libName = RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "llama.dll" : "libllama.so";
+            string llamaPath = null;
+            foreach (var dir in searchArray)
+            {
+                if (!Directory.Exists(dir)) continue;
+                var candidate = Directory.GetFiles(dir, libName, SearchOption.AllDirectories).FirstOrDefault();
+                if (candidate != null) { llamaPath = candidate; break; }
+            }
+
+            if (llamaPath == null)
+                throw new FileNotFoundException($"No se encontró '{libName}' en {string.Join(", ", searchArray)}");
+
+            var libDir = Path.GetDirectoryName(llamaPath);
+            Dbg($"LLamaSharp usando librería nativa: {llamaPath}");
+
+            // Cargar dependencias ggml manualmente (Linux) y backends
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+            {
+                foreach (var dep in new[] { "libggml-base.so", "libggml-vulkan.so", "libggml-cpu.so", "libggml.so" })
+                {
+                    var depPath = Directory.GetFiles(libDir, dep, SearchOption.AllDirectories).FirstOrDefault();
+                    if (depPath != null)
+                    {
+                        try { NativeLibrary.Load(depPath); Dbg($"Dependencia cargada: {depPath}"); }
+                        catch (Exception ex) { Dbg($"WARN {dep}: {ex.Message}"); }
+                    }
+                }
+
+                try
+                {
+                    var prev = Environment.CurrentDirectory;
+                    Environment.CurrentDirectory = libDir;
+                    ggml_backend_load_all_from_path(libDir);
+                    Environment.CurrentDirectory = prev;
+                    ulong devCount = (ulong)ggml_backend_dev_count();
+                    Dbg($"Dispositivos ggml detectados: {devCount}");
+                    for (ulong i = 0; i < devCount; i++)
+                    {
+                        var dev = ggml_backend_dev_get((UIntPtr)i);
+                        string desc = Marshal.PtrToStringUTF8(ggml_backend_dev_description(dev)) ?? "?";
+                        Dbg($"  Device[{i}]: {desc}");
+                    }
+                }
+                catch (Exception ex) { Dbg("WARN ggml_backend_load_all_from_path: " + ex.Message); }
+            }
+
+            NativeLibraryConfig.All
+                .WithSearchDirectory(libDir)
+                .WithLibrary(libName, llamaPath)
+                .WithLogCallback((level, message) =>
+                {
+                    if (level >= LLamaLogLevel.Info)
+                        Dbg($"[llama {level}] {message.TrimEnd('\n')}");
+                });
+
+            _modelParams = new ModelParams(ggufFile)
+            {
+                ContextSize = ContextSize,
+                GpuLayerCount = 99,
+                MainGpu = 0,
+                Threads = 4,
+                BatchSize = 512,
+                FlashAttention = false
+            };
+
+            Dbg($"Cargando modelo GGUF (Context={ContextSize}): {ggufFile}");
+            _llamaModel = LLamaWeights.LoadFromFile(_modelParams);
+
+            string sysInfo = Marshal.PtrToStringUTF8(NativeApi.llama_print_system_info()) ?? "";
+            Dbg($"Sistema llama.cpp: {sysInfo}");
+        }
+
+        private void ConfigureLinuxVulkan()
+        {
             unsetenv("VK_LAYER_PATH");
             setenv("DISABLE_VK_LAYER_VALVE_steam_overlay_1", "1", 1);
             setenv("DISABLE_VK_LAYER_VALVE_steam_fossilize_1", "1", 1);
@@ -53,113 +143,24 @@ namespace ClientPlugin
             if (File.Exists("/usr/lib/libvulkan.so.1"))
                 try { NativeLibrary.Load("/usr/lib/libvulkan.so.1"); } catch { }
 
-            string radvIcd = File.Exists("/usr/share/vulkan/icd.d/radeon_icd.x86_64.json")
-                ? "/usr/share/vulkan/icd.d/radeon_icd.x86_64.json"
-                : "/usr/share/vulkan/icd.d/radeon_icd.json";
-            if (File.Exists(radvIcd))
+            string[] icdCandidates =
             {
-                setenv("VK_DRIVER_FILES", radvIcd, 1);
-                setenv("VK_ICD_FILENAMES", radvIcd, 1);
-                Dbg($"Vulkan ICD forzado a: {radvIcd}");
-            }
-
-            var pluginDir = Path.GetDirectoryName(typeof(Plugin).Assembly.Location) ?? ".";
-
-            var nugetVulkan = Path.Combine(pluginDir, "runtimes", "linux-x64", "native", "vulkan");
-
-            // Si la carpeta vulkan/ no existe junto al plugin, buscarla en el proyecto
-            if (!Directory.Exists(nugetVulkan))
-            {
-                var projectDir = Path.GetFullPath(Path.Combine(pluginDir, "..", "..", "..", "..", ".."));
-                nugetVulkan = Path.Combine(projectDir, "ClientPlugin", "bin", "Debug", "net10.0", "linux-x64", "runtimes", "linux-x64", "native", "vulkan");
-            }
-
-            var searchDirs = new[] { nugetVulkan, "/usr/local/lib/llama-vulkan", pluginDir };
-
-            foreach (var depName in new[] { "libggml-base.so", "libggml-vulkan.so", "libggml-cpu.so", "libggml.so" })
-            {
-                string depPath = null;
-                foreach (var dir in searchDirs)
-                {
-                    if (!Directory.Exists(dir)) continue;
-                    depPath = Directory.GetFiles(dir, depName, SearchOption.AllDirectories).FirstOrDefault();
-                    if (depPath != null) break;
-                }
-
-                if (depPath != null)
-                {
-                    try
-                    {
-                        NativeLibrary.Load(depPath);
-                        Dbg($"Dependencia nativa cargada: {depPath}");
-                    }
-                    catch (Exception ex) { Dbg($"WARN cargando {depName}: {ex.Message}"); }
-                }
-            }
-
-            var vulkanLib = File.Exists("/usr/local/lib/llama-vulkan/libllama.so")
-                ? "/usr/local/lib/llama-vulkan/libllama.so"
-                : Directory.GetFiles(pluginDir, "libllama.so", SearchOption.AllDirectories).FirstOrDefault();
-
-            if (!string.IsNullOrEmpty(vulkanLib))
-            {
-                try
-                {
-                    var libDir = Path.GetDirectoryName(vulkanLib);
-                    NativeLibraryConfig.All
-                        .WithSearchDirectory(nugetVulkan)
-                        .WithLibrary(vulkanLib, null)
-                        .WithLogCallback((level, message) =>
-                        {
-                            if (level >= LLamaLogLevel.Info)
-                                Dbg($"[llama {level}] {message.TrimEnd('\n')}");
-                        });
-                    Dbg($"LLamaSharp configurado con librería nativa: {vulkanLib}");
-
-                    var prevDir = Environment.CurrentDirectory;
-                    try
-                    {
-                        Environment.CurrentDirectory = libDir;
-                        ggml_backend_load_all_from_path(libDir);
-                        Dbg($"Backends ggml cargados desde: {libDir}");
-
-                        ulong devCount = (ulong)ggml_backend_dev_count();
-                        Dbg($"Dispositivos ggml detectados: {devCount}");
-                        for (ulong i = 0; i < devCount; i++)
-                        {
-                            var dev = ggml_backend_dev_get((UIntPtr)i);
-                            string desc = Marshal.PtrToStringUTF8(ggml_backend_dev_description(dev)) ?? "?";
-                            Dbg($"  Device[{i}]: {desc}");
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        Dbg("WARN ggml_backend_load_all_from_path: " + ex.Message);
-                    }
-                    finally
-                    {
-                        Environment.CurrentDirectory = prevDir;
-                    }
-                }
-                catch (Exception ex) { Dbg("WARN WithLibrary: " + ex.Message); }
-            }
-
-            _modelParams = new ModelParams(ggufFile)
-            {
-                ContextSize = ContextSize,
-                GpuLayerCount = 99,
-                MainGpu = 0,
-                // UseMemorymap = false,
-                Threads = 4,
-                BatchSize = 512,
-                FlashAttention = false
+                "/usr/share/vulkan/icd.d/radeon_icd.x86_64.json",
+                "/usr/share/vulkan/icd.d/radeon_icd.json",
+                "/usr/share/vulkan/icd.d/nvidia_icd.x86_64.json",
+                "/usr/share/vulkan/icd.d/nvidia_icd.json",
+                "/etc/vulkan/icd.d/nvidia_icd.json",
             };
-
-            Dbg($"Cargando modelo GGUF en GPU Vulkan (Context={ContextSize}): {ggufFile}");
-            _llamaModel = LLamaWeights.LoadFromFile(_modelParams);
-
-            string sysInfo = Marshal.PtrToStringUTF8(NativeApi.llama_print_system_info()) ?? "";
-            Dbg($"Sistema llama.cpp: {sysInfo}");
+            foreach (var icd in icdCandidates)
+            {
+                if (File.Exists(icd))
+                {
+                    setenv("VK_DRIVER_FILES", icd, 1);
+                    setenv("VK_ICD_FILENAMES", icd, 1);
+                    Dbg($"Vulkan ICD forzado a: {icd}");
+                    break;
+                }
+            }
         }
 
         private static string ResolveGgufPath(string path)
