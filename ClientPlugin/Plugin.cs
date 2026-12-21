@@ -1,4 +1,5 @@
-﻿using System;
+﻿
+using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
@@ -122,6 +123,9 @@ namespace ClientPlugin
                     var (pb, grid) = FindTarget(targetGrid);
                     string gridName = grid?.DisplayName;
 
+                    _lastOrderText = text;
+                    _lastShipSummary = grid != null ? BuildFullShipReport(grid) : "";
+
                     bool answeredLocally = false;
                     if (grid != null)
                     {
@@ -143,12 +147,6 @@ namespace ClientPlugin
                         {
                             try
                             {
-                                if (string.IsNullOrWhiteSpace(blocksList))
-                                {
-                                    Dbg("[planner] contexto vacío, no se llama al LLM");
-                                    _outputQueue.Enqueue(("No encontré bloques relevantes para esa orden, capitán.", gridName));
-                                    return;
-                                }
                                 string planJson = PlanActions(text, blocksList);
                                 Dbg($"[planner] {planJson}");
                                 _planQueue.Enqueue((planJson, text, gridName));
@@ -194,7 +192,7 @@ namespace ClientPlugin
                     if (entity is MyCubeGrid grid)
                     {
                         grids++;
-                        foreach (var block in grid.GetFatBlocks<MyCubeBlock>())
+                        foreach (var block in GetConstructBlocks(grid))
                         {
                             if (block is Sandbox.ModAPI.Ingame.IMyProgrammableBlock pb)
                             {

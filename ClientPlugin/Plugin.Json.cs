@@ -209,7 +209,7 @@ namespace ClientPlugin
             if (p == "upperlimitdeg" || p == "upperlimit" || p == "limitesuperior" ||
                 p == "límite superior" || p == "angulomaximo")
                 return "UpperLimitDeg";
-            if (p == "rotorspeed" || p == "velocidadrotor")
+            if (p == "rotorspeed" || p == "velocidadrotor" || p == "hingespeed" || p == "velocidadbisagra")
                 return "Velocity";
 
             // ----------------------------------------------------------------
@@ -382,7 +382,7 @@ namespace ClientPlugin
                 System.Globalization.CultureInfo.InvariantCulture, out var v))
                 return value;
 
-            float min = 0f, max = float.MaxValue;
+            float min = -10f, max = 10f;
             switch (prop)
             {
                 // Lights
@@ -397,8 +397,8 @@ namespace ClientPlugin
                 case "ThrustOverridePercentage": max = 1f;   break;
 
                 // Piston
-                case "Velocity":                 max = 10f;  break;
-                case "MaxVelocity":              max = 10f;  break;
+                case "Velocity":                 min = -10f; max = 10f;  break;
+                case "MaxVelocity":              min = 0f;   max = 10f;  break;
 
                 // Rotor
                 case "Angle":                    min = -360f; max = 360f; break;

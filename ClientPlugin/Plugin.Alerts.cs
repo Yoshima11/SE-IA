@@ -32,7 +32,7 @@ namespace ClientPlugin
                 // 1. Baterías bajas (< 15% y descargando)
                 float curPower = 0f, maxPower = 0f;
                 bool anyRecharging = false;
-                foreach (var b in grid.GetFatBlocks<MyCubeBlock>())
+                foreach (var b in GetConstructBlocks(grid))
                 {
                     if (b is IMyBatteryBlock bat && bat.Enabled)
                     {
@@ -50,7 +50,7 @@ namespace ClientPlugin
 
                 // 2. Tanques de Hidrógeno bajos (< 15%)
                 double h2Cur = 0, h2Cap = 0;
-                foreach (var b in grid.GetFatBlocks<MyCubeBlock>())
+                foreach (var b in GetConstructBlocks(grid))
                 {
                     if (b is IMyGasTank tank && tank.Enabled)
                     {
@@ -72,7 +72,7 @@ namespace ClientPlugin
 
                 // 3. Fuga de oxígeno / despresurización
                 string leakedVent = null;
-                foreach (var b in grid.GetFatBlocks<MyCubeBlock>())
+                foreach (var b in GetConstructBlocks(grid))
                 {
                     if (b is IMyAirVent vent && vent.Enabled && !vent.Depressurize && !vent.CanPressurize)
                     {
@@ -86,7 +86,7 @@ namespace ClientPlugin
 
                 // 4. Contenedores llenos (>= 95%)
                 string fullCargo = null;
-                foreach (var b in grid.GetFatBlocks<MyCubeBlock>())
+                foreach (var b in GetConstructBlocks(grid))
                 {
                     if (b is IMyCargoContainer && b.HasInventory)
                     {

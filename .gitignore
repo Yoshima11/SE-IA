@@ -380,3 +380,5 @@ models/
 *.safetensors
 *.onnx
 *.onnx.data
+*.log
+models/gguf/*.gguf

@@ -46,16 +46,20 @@ private void ProcessCommand(string data)
 
     switch (p[0])
     {
-        case "STOP":       HandleStop(); break;
-        case "LIGHTS":     HandleLights(p); break;
-        case "THRUST":     HandleThrust(p); break;
-        case "GYRO":       HandleGyro(p); break;
-        case "ACTIVATE":   HandleActivate(p); break;
-        case "INVOKE":     HandleInvoke(p); break;
-        case "SET_PROP":   HandleSetProperty(p); break;
-        case "GET_PROP":   HandleGetProperty(p); break;
-        case "LIST_PROPS": HandleListProps(p); break;
-        default:           Reply("ERR", $"Acción desconocida: {p[0]}"); break;
+        case "STOP":        HandleStop(); break;
+        case "LIGHTS":      HandleLights(p); break;
+        case "THRUST":      HandleThrust(p); break;
+        case "GYRO":        HandleGyro(p); break;
+        case "ACTIVATE":    HandleActivate(p); break;
+        case "INVOKE":      HandleInvoke(p); break;
+        case "SET_PROP":    HandleSetProperty(p); break;
+        case "GET_PROP":    HandleGetProperty(p); break;
+        case "LIST_PROPS":  HandleListProps(p); break;
+        case "PRODUCE":     HandleProduce(p, false); break;
+        case "DISASSEMBLE": HandleProduce(p, true); break;
+        case "CLEAR_QUEUE": HandleClearQueue(p); break;
+        case "MOVE":        HandleMoveItems(p); break;
+        default:            Reply("ERR", $"Acción desconocida: {p[0]}"); break;
     }
 }
 
@@ -64,7 +68,7 @@ private IMyTerminalBlock FindBlock(string name)
     if (string.IsNullOrEmpty(name)) return null;
 
     var all = new List<IMyTerminalBlock>();
-    GridTerminalSystem.GetBlocksOfType<IMyTerminalBlock>(all, b => b.CubeGrid == Me.CubeGrid);
+    GridTerminalSystem.GetBlocksOfType<IMyTerminalBlock>(all, b => Me.IsSameConstructAs(b));
 
     foreach (var b in all)
         if (!string.IsNullOrEmpty(b.CustomName) && b.CustomName.Equals(name, StringComparison.OrdinalIgnoreCase))
@@ -109,7 +113,7 @@ private List<IMyTerminalBlock> FindBlocksOrGroup(string name)
     if (matchedGroup != null)
     {
         var groupBlocks = new List<IMyTerminalBlock>();
-        matchedGroup.GetBlocksOfType<IMyTerminalBlock>(groupBlocks, b => b.CubeGrid == Me.CubeGrid);
+        matchedGroup.GetBlocksOfType<IMyTerminalBlock>(groupBlocks, b => Me.IsSameConstructAs(b));
         if (groupBlocks.Count > 0) return groupBlocks;
     }
 
@@ -128,14 +132,14 @@ private float ParseF(string s, float fallback = 0f)
 private List<IMyThrust> Thrusters()
 {
     var list = new List<IMyThrust>();
-    GridTerminalSystem.GetBlocksOfType<IMyThrust>(list, b => b.CubeGrid == Me.CubeGrid);
+    GridTerminalSystem.GetBlocksOfType<IMyThrust>(list, b => Me.IsSameConstructAs(b));
     return list;
 }
 
 private List<IMyGyro> Gyros()
 {
     var list = new List<IMyGyro>();
-    GridTerminalSystem.GetBlocksOfType<IMyGyro>(list, b => b.CubeGrid == Me.CubeGrid);
+    GridTerminalSystem.GetBlocksOfType<IMyGyro>(list, b => Me.IsSameConstructAs(b));
     return list;
 }
 
@@ -151,7 +155,7 @@ private void HandleStop()
     }
 
     var ships = new List<IMyShipController>();
-    GridTerminalSystem.GetBlocksOfType<IMyShipController>(ships, b => b.CubeGrid == Me.CubeGrid);
+    GridTerminalSystem.GetBlocksOfType<IMyShipController>(ships, b => Me.IsSameConstructAs(b));
     foreach (var s in ships) s.DampenersOverride = true;
 
     Reply("OK", "Nave detenida e inercia activada");
@@ -164,7 +168,7 @@ private void HandleLights(string[] p)
     int count = 0;
 
     var lights = new List<IMyLightingBlock>();
-    GridTerminalSystem.GetBlocksOfType<IMyLightingBlock>(lights, b => b.CubeGrid == Me.CubeGrid);
+    GridTerminalSystem.GetBlocksOfType<IMyLightingBlock>(lights, b => Me.IsSameConstructAs(b));
     foreach (var l in lights) { l.Enabled = on; count++; }
 
     Reply("OK", $"{count} luces {(on ? "encendidas" : "apagadas")}");
@@ -310,31 +314,45 @@ private bool InvokeOnSingleBlock(IMyTerminalBlock block, string method, out stri
             break;
         case "Extend":
             var pi1 = block as IMyPistonBase;
-            if (pi1 != null) { pi1.Extend(); msg = $"{label}: extendiendo"; return true; }
+            if (pi1 != null)
+            {
+                if (Math.Abs(pi1.Velocity) < 0.05f) pi1.Velocity = 2.0f;
+                pi1.Extend();
+                msg = $"{label}: extendiendo ({pi1.Velocity:0.##} m/s)";
+                return true;
+            }
             break;
         case "Retract":
             var pi2 = block as IMyPistonBase;
-            if (pi2 != null) { pi2.Retract(); msg = $"{label}: retrayendo"; return true; }
+            if (pi2 != null)
+            {
+                if (Math.Abs(pi2.Velocity) < 0.05f) pi2.Velocity = -2.0f;
+                pi2.Retract();
+                msg = $"{label}: retrayendo ({pi2.Velocity:0.##} m/s)";
+                return true;
+            }
             break;
         case "Reverse":
             var pi3 = block as IMyPistonBase;
             if (pi3 != null) { pi3.Reverse(); msg = $"{label}: invertido"; return true; }
+            var rRev = block as IMyMotorStator;
+            if (rRev != null) { rRev.TargetVelocityRPM = -rRev.TargetVelocityRPM; msg = $"{label}: sentido invertido"; return true; }
             break;
         case "Attach":
             var r1 = block as IMyMotorStator;
-            if (r1 != null) { r1.Attach(); msg = $"{label}: rotor acoplado"; return true; }
+            if (r1 != null) { r1.Attach(); msg = $"{label}: acoplado"; return true; }
             break;
         case "Detach":
             var r2 = block as IMyMotorStator;
-            if (r2 != null) { r2.Detach(); msg = $"{label}: rotor desacoplado"; return true; }
+            if (r2 != null) { r2.Detach(); msg = $"{label}: desacoplado"; return true; }
             break;
         case "Lock":
             var lg1 = block as IMyLandingGear;
-            if (lg1 != null) { lg1.Lock(); msg = $"{label}: tren bloqueado"; return true; }
+            if (lg1 != null) { lg1.Lock(); msg = $"{label}: bloqueado"; return true; }
             break;
         case "Unlock":
             var lg2 = block as IMyLandingGear;
-            if (lg2 != null) { lg2.Unlock(); msg = $"{label}: tren desbloqueado"; return true; }
+            if (lg2 != null) { lg2.Unlock(); msg = $"{label}: desbloqueado"; return true; }
             break;
         case "Toggle":
             var f1 = block as IMyFunctionalBlock;
@@ -513,7 +531,17 @@ private bool TrySetInterfaceProperty(IMyTerminalBlock block, string propId, stri
         if (propId == "BrakingTorque") { rotor.BrakingTorque = ParseF(value); msg = $"{label}.BrakingTorque = {rotor.BrakingTorque:0.##}"; return true; }
         if (propId == "LowerLimitDeg") { rotor.LowerLimitDeg = ParseF(value); msg = $"{label}.LowerLimitDeg = {rotor.LowerLimitDeg:0.##}"; return true; }
         if (propId == "UpperLimitDeg") { rotor.UpperLimitDeg = ParseF(value); msg = $"{label}.UpperLimitDeg = {rotor.UpperLimitDeg:0.##}"; return true; }
+        if (propId == "Velocity")      { rotor.TargetVelocityRPM = ParseF(value); msg = $"{label}.Velocity = {rotor.TargetVelocityRPM:0.##}"; return true; }
     }
+
+    var asm = block as IMyAssembler;
+    if (asm != null && (propId == "RepeatMode" || propId == "Repeating"))
+    {
+        asm.Repeating = value.Equals("true", StringComparison.OrdinalIgnoreCase);
+        msg = $"{label}.Repeating = {asm.Repeating}";
+        return true;
+    }
+
     var door = block as IMyDoor;
     if (door != null && propId == "Open")
     {
@@ -627,8 +655,8 @@ private bool TryGetInterfaceProperty(IMyTerminalBlock block, string propId, stri
     var piston = block as IMyPistonBase;
     if (piston != null)
     {
-        if (propId == "Velocity")    { result = $"{label}.Velocity = {piston.Velocity:0.##}"; return true; }
-        if (propId == "MaxVelocity") { result = $"{label}.MaxVelocity = {piston.MaxVelocity:0.##}"; return true; }
+        if (propId == "Velocity")        { result = $"{label}.Velocity = {piston.Velocity:0.##}"; return true; }
+        if (propId == "MaxVelocity")     { result = $"{label}.MaxVelocity = {piston.MaxVelocity:0.##}"; return true; }
         if (propId == "CurrentPosition") { result = $"{label}.Position = {piston.CurrentPosition:0.##}"; return true; }
     }
 
@@ -720,4 +748,218 @@ private void HandleListProps(string[] p)
 
     string label = string.IsNullOrEmpty(block.CustomName) ? blockName : block.CustomName;
     Reply("OK", $"Props de {label}: {string.Join(", ", names)}");
+}
+
+private void HandleProduce(string[] p, bool disassemble)
+{
+    if (p.Length < 4) { Reply("ERR", "PRODUCE incompleto"); return; }
+    string blockName = p[1];
+    string bpName = p[2];
+    float amount = ParseF(p[3], 1f);
+    if (amount <= 0f) amount = 1f;
+
+    IMyAssembler assembler = null;
+    if (!string.IsNullOrEmpty(blockName) && !blockName.Equals("auto", StringComparison.OrdinalIgnoreCase))
+    {
+        assembler = FindBlock(blockName) as IMyAssembler;
+    }
+    if (assembler == null)
+    {
+        var list = new List<IMyAssembler>();
+        GridTerminalSystem.GetBlocksOfType<IMyAssembler>(list, b => Me.IsSameConstructAs(b) && b.Enabled);
+        if (list.Count > 0) assembler = list[0];
+    }
+    if (assembler == null)
+    {
+        Reply("ERR", "No se encontró ningún ensamblador operativo");
+        return;
+    }
+
+    string fullBpId = bpName.StartsWith("MyObjectBuilder_", StringComparison.OrdinalIgnoreCase)
+        ? bpName
+        : "MyObjectBuilder_BlueprintDefinition/" + bpName;
+
+    MyDefinitionId bpId;
+    if (!MyDefinitionId.TryParse(fullBpId, out bpId))
+    {
+        Reply("ERR", $"Blueprint inválido: '{bpName}'");
+        return;
+    }
+
+    try
+    {
+        assembler.Enabled = true;
+        assembler.Mode = disassemble ? MyAssemblerMode.Disassembly : MyAssemblerMode.Assembly;
+        assembler.AddQueueItem(bpId, (MyFixedPoint)amount);
+        string label = string.IsNullOrEmpty(assembler.CustomName) ? "Ensamblador" : assembler.CustomName;
+        string modeWord = disassemble ? "desensamblar" : "fabricar";
+        Reply("OK", $"{label}: encolados {amount:0}x {bpName} para {modeWord}");
+    }
+    catch (Exception ex)
+    {
+        Reply("ERR", $"No se pudo encolar '{bpName}': {ex.Message}");
+    }
+}
+
+private void HandleClearQueue(string[] p)
+{
+    string blockName = p.Length >= 2 ? p[1] : "auto";
+    string itemFilter = p.Length >= 3 ? p[2] : "ALL";
+
+    var targets = new List<IMyAssembler>();
+    if (!string.IsNullOrEmpty(blockName) && !blockName.Equals("auto", StringComparison.OrdinalIgnoreCase))
+    {
+        var single = FindBlock(blockName) as IMyAssembler;
+        if (single != null) targets.Add(single);
+    }
+    if (targets.Count == 0)
+    {
+        GridTerminalSystem.GetBlocksOfType<IMyAssembler>(targets, b => Me.IsSameConstructAs(b));
+    }
+    if (targets.Count == 0)
+    {
+        Reply("ERR", "No se encontró ningún ensamblador o kit de supervivencia");
+        return;
+    }
+
+    int clearedTotal = 0;
+    string lastLabel = "";
+    foreach (var asm in targets)
+    {
+        string label = string.IsNullOrEmpty(asm.CustomName) ? "Ensamblador" : asm.CustomName;
+        lastLabel = label;
+
+        if (string.IsNullOrEmpty(itemFilter) || itemFilter.Equals("ALL", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!asm.IsQueueEmpty)
+            {
+                asm.ClearQueue();
+                clearedTotal++;
+            }
+        }
+        else
+        {
+            var queue = new List<MyProductionItem>();
+            asm.GetQueue(queue);
+            for (int i = queue.Count - 1; i >= 0; i--)
+            {
+                string bpSub = queue[i].BlueprintId.SubtypeName;
+                if (bpSub.IndexOf(itemFilter, StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    asm.RemoveQueueItem(i, queue[i].Amount);
+                    clearedTotal++;
+                }
+            }
+        }
+    }
+
+    if (clearedTotal > 0)
+        Reply("OK", itemFilter.Equals("ALL", StringComparison.OrdinalIgnoreCase)
+            ? $"{lastLabel}: cola de producción vaciada"
+            : $"{lastLabel}: eliminado '{itemFilter}' de la cola");
+    else
+        Reply("OK", $"{lastLabel}: la cola de producción ya estaba vacía");
+}
+
+private void HandleMoveItems(string[] p)
+{
+    if (p.Length < 5) { Reply("ERR", "MOVE incompleto"); return; }
+    string srcName = p[1];
+    string dstName = p[2];
+    string itemSub = p[3];
+    float requested = ParseF(p[4], 0f);
+
+    if (string.IsNullOrEmpty(dstName) || dstName.Equals("NONE", StringComparison.OrdinalIgnoreCase))
+    {
+        Reply("ERR", "No se especificó un contenedor de destino válido");
+        return;
+    }
+
+    var dstBlocks = FindBlocksOrGroup(dstName);
+    IMyTerminalBlock dstBlock = null;
+    foreach (var b in dstBlocks)
+        if (b.HasInventory) { dstBlock = b; break; }
+
+    if (dstBlock == null)
+    {
+        Reply("ERR", $"Destino '{dstName}' no encontrado o sin inventario");
+        return;
+    }
+
+    var srcBlocks = new List<IMyTerminalBlock>();
+    var seenIds = new HashSet<long>();
+
+    if (!string.IsNullOrEmpty(srcName) && !srcName.Equals("auto", StringComparison.OrdinalIgnoreCase)
+        && !srcName.Equals(dstName, StringComparison.OrdinalIgnoreCase))
+    {
+        foreach (var b in FindBlocksOrGroup(srcName))
+        {
+            if (b.HasInventory && b.EntityId != dstBlock.EntityId && seenIds.Add(b.EntityId))
+                srcBlocks.Add(b);
+        }
+    }
+
+    var allInvBlocks = new List<IMyTerminalBlock>();
+    GridTerminalSystem.GetBlocksOfType<IMyTerminalBlock>(allInvBlocks,
+        b => Me.IsSameConstructAs(b) && b.HasInventory && b.EntityId != dstBlock.EntityId);
+    foreach (var b in allInvBlocks)
+    {
+        if (seenIds.Add(b.EntityId))
+            srcBlocks.Add(b);
+    }
+
+    if (srcBlocks.Count == 0)
+    {
+        Reply("ERR", $"No hay bloques con inventario disponibles para mover hacia '{dstName}'");
+        return;
+    }
+
+    bool wantIngot = itemSub.EndsWith("Ingot", StringComparison.OrdinalIgnoreCase) || itemSub.EndsWith("Nugget", StringComparison.OrdinalIgnoreCase);
+    bool wantOre   = itemSub.EndsWith("Ore", StringComparison.OrdinalIgnoreCase);
+    string cleanSub = itemSub;
+    if (itemSub.EndsWith("Nugget", StringComparison.OrdinalIgnoreCase)) cleanSub = itemSub.Substring(0, itemSub.Length - 6);
+    else if (wantIngot) cleanSub = itemSub.Substring(0, itemSub.Length - 5);
+    else if (wantOre)   cleanSub = itemSub.Substring(0, itemSub.Length - 3);
+
+    var dstInv = dstBlock.GetInventory(0);
+    MyFixedPoint movedTotal = 0;
+    MyFixedPoint remaining = requested > 0f ? (MyFixedPoint)requested : MyFixedPoint.MaxValue;
+
+    foreach (var srcBlock in srcBlocks)
+    {
+        if (remaining <= 0) break;
+        if (!srcBlock.HasInventory || srcBlock.EntityId == dstBlock.EntityId) continue;
+
+        var srcInv = srcBlock.GetInventory(srcBlock.InventoryCount - 1);
+        var items = new List<MyInventoryItem>();
+        srcInv.GetItems(items);
+
+        for (int i = items.Count - 1; i >= 0 && remaining > 0; i--)
+        {
+            var it = items[i];
+            string sub = it.Type.SubtypeId;
+            string typeId = it.Type.TypeId;
+
+            if (wantIngot && typeId.IndexOf("Ingot", StringComparison.OrdinalIgnoreCase) < 0) continue;
+            if (wantOre   && typeId.IndexOf("Ore", StringComparison.OrdinalIgnoreCase) < 0) continue;
+
+            bool match = string.IsNullOrEmpty(cleanSub) || cleanSub.Equals("ALL", StringComparison.OrdinalIgnoreCase)
+                      || sub.Equals(cleanSub, StringComparison.OrdinalIgnoreCase)
+                      || sub.IndexOf(cleanSub, StringComparison.OrdinalIgnoreCase) >= 0;
+            if (!match) continue;
+
+            MyFixedPoint toMove = it.Amount < remaining ? it.Amount : remaining;
+            if (srcInv.TransferItemTo(dstInv, i, null, true, toMove))
+            {
+                movedTotal += toMove;
+                remaining -= toMove;
+            }
+        }
+    }
+
+    string dstLabel = string.IsNullOrEmpty(dstBlock.CustomName) ? dstName : dstBlock.CustomName;
+    if (movedTotal > 0)
+        Reply("OK", $"Transferidos {(double)movedTotal:0.##}x {itemSub} hacia '{dstLabel}'");
+    else
+        Reply("ERR", $"No encontré '{itemSub}' disponible para mover hacia '{dstLabel}'");
 }

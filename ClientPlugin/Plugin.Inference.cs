@@ -77,7 +77,6 @@ namespace ClientPlugin
             var libDir = Path.GetDirectoryName(llamaPath);
             Dbg($"LLamaSharp usando librería nativa: {llamaPath}");
 
-            // Cargar dependencias ggml manualmente (Linux) y backends
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
             {
                 foreach (var dep in new[] { "libggml-base.so", "libggml-vulkan.so", "libggml-cpu.so", "libggml.so" })
@@ -122,8 +121,9 @@ namespace ClientPlugin
                 ContextSize = ContextSize,
                 GpuLayerCount = 99,
                 MainGpu = 0,
-                Threads = 4,
-                BatchSize = 512,
+                Threads = 3,
+                BatchSize = 128,
+                UBatchSize = 128,
                 FlashAttention = false
             };
 
@@ -174,6 +174,54 @@ namespace ClientPlugin
             return null;
         }
 
+        private string GenerateConversational(string system, string user, int maxNewTokens)
+        {
+            lock (_inferenceLock)
+            {
+                return GenerateConversationalAsync(system, user, maxNewTokens).GetAwaiter().GetResult();
+            }
+        }
+
+        private async Task<string> GenerateConversationalAsync(string system, string user, int maxNewTokens)
+        {
+            if (_llamaModel == null || _modelParams == null)
+                return "Error: Modelo no cargado.";
+
+            try
+            {
+                var executor = new StatelessExecutor(_llamaModel, _modelParams);
+                string promptToRun = $"<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n";
+
+                var inferenceParams = new InferenceParams
+                {
+                    MaxTokens = maxNewTokens,
+                    AntiPrompts = new List<string> { "<|im_end|>", "<|endoftext|>", "\nCapitán:", "\nUser:" },
+                    SamplingPipeline = new DefaultSamplingPipeline
+                    {
+                        Temperature = 0.65f,
+                        TopP = 0.9f
+                    }
+                };
+
+                var sb = new StringBuilder();
+                await foreach (var piece in executor.InferAsync(promptToRun, inferenceParams))
+                {
+                    sb.Append(piece);
+                    await Task.Delay(8);
+                }
+
+                return sb.ToString()
+                    .Replace("<|im_end|>", "")
+                    .Replace("<|endoftext|>", "")
+                    .Trim();
+            }
+            catch (Exception ex)
+            {
+                Dbg("ERROR GenerateConversational: " + ex);
+                return "Error: " + ex.Message;
+            }
+        }
+
         private string GenerateShort(string system, string user, int maxNewTokens)
         {
             lock (_inferenceLock)
@@ -194,7 +242,7 @@ namespace ClientPlugin
 
                 var inferenceParams = new InferenceParams
                 {
-                    MaxTokens = Math.Min(maxNewTokens, 350),
+                    MaxTokens = Math.Min(maxNewTokens, 600),
                     AntiPrompts = new List<string> { "<|im_end|>", "<|endoftext|>", "\nOrder:", "\nUser:" },
                     SamplingPipeline = new DefaultSamplingPipeline
                     {
@@ -209,6 +257,7 @@ namespace ClientPlugin
                     sb.Append(piece);
                     if (IsJsonComplete(sb.ToString()))
                         break;
+                    await Task.Delay(8);
                 }
 
                 return sb.ToString()
@@ -226,7 +275,7 @@ namespace ClientPlugin
         public string GenerateManual(string userPrompt, string gridContext)
         {
             var user = string.IsNullOrEmpty(gridContext) ? userPrompt : $"{gridContext}\nUser: {userPrompt}";
-            return GenerateShort(PlannerSystemPrompt, user, 350);
+            return GenerateShort(PlannerSystemPrompt, user, 600);
         }
 
         private static bool IsJsonComplete(string text)

@@ -175,7 +175,7 @@ namespace ClientPlugin
 
             double cur = 0, cap = 0;
             var tanks = new List<string>();
-            foreach (var b in grid.GetFatBlocks<MyCubeBlock>())
+            foreach (var b in GetConstructBlocks(grid))
             {
                 if (b is IMyGasTank tank)
                 {
@@ -399,7 +399,7 @@ namespace ClientPlugin
         {
             var agg = new Dictionary<string, ItemAggregate>(StringComparer.OrdinalIgnoreCase);
 
-            foreach (var b in grid.GetFatBlocks<MyCubeBlock>())
+            foreach (var b in GetConstructBlocks(grid))
             {
                 if (!b.HasInventory) continue;
 
@@ -417,6 +417,64 @@ namespace ClientPlugin
 
             AddPlayerInventory(agg);
             return agg;
+        }
+
+
+        private static readonly Dictionary<string, string> BlueprintAliases = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["SteelPlate"] = "SteelPlate",
+            ["Construction"] = "ConstructionComponent",
+            ["ConstructionComponent"] = "ConstructionComponent",
+            ["InteriorPlate"] = "InteriorPlate",
+            ["MetalGrid"] = "MetalGrid",
+            ["LargeTube"] = "LargeTube",
+            ["SmallTube"] = "SmallTube",
+            ["Motor"] = "MotorComponent",
+            ["MotorComponent"] = "MotorComponent",
+            ["Display"] = "Display",
+            ["Computer"] = "ComputerComponent",
+            ["ComputerComponent"] = "ComputerComponent",
+            ["SolarCell"] = "SolarCell",
+            ["PowerCell"] = "PowerCell",
+            ["RadioCommunicationComponent"] = "RadioCommunicationComponent",
+            ["DetectorComponent"] = "DetectorComponent",
+            ["Explosives"] = "ExplosivesComponent",
+            ["MedicalComponent"] = "MedicalComponent",
+            ["Reactor"] = "ReactorComponent",
+            ["Thrust"] = "ThrustComponent",
+            ["GravityGeneratorComponent"] = "GravityGeneratorComponent",
+            ["GatlingAmmo"] = "NATO_25x184mmMagazine",
+            ["Missile200mm"] = "Missile200mm",
+            ["AutocannonAmmo"] = "AutocannonClip",
+            ["ArtilleryAmmo"] = "LargeCalibreAmmo",
+            ["RailgunAmmo"] = "LargeRailgunAmmo",
+            ["HydrogenBottle"] = "HydrogenBottle",
+            ["OxygenBottle"] = "OxygenBottle",
+        };
+
+        private static string ResolveItemSubtype(string rawItem)
+        {
+            if (string.IsNullOrWhiteSpace(rawItem)) return "ALL";
+            string clean = RemoveAccents(rawItem.Trim().ToLowerInvariant());
+            if (clean == "todo" || clean == "todos" || clean == "all") return "ALL";
+
+            foreach (var kv in ItemSynonyms)
+            {
+                if (kv.Key.Equals(rawItem.Trim(), StringComparison.OrdinalIgnoreCase))
+                    return kv.Key;
+                foreach (var syn in kv.Value)
+                {
+                    if (RemoveAccents(syn.ToLowerInvariant()) == clean)
+                        return kv.Key;
+                }
+            }
+            return rawItem.Trim();
+        }
+
+        private static string ResolveBlueprintSubtype(string rawItem)
+        {
+            string sub = ResolveItemSubtype(rawItem);
+            return BlueprintAliases.TryGetValue(sub, out var bp) ? bp : sub;
         }
     }
 }

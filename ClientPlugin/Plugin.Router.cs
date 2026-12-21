@@ -48,7 +48,7 @@ namespace ClientPlugin
                 {
                     if (entity is MyCubeGrid grid)
                     {
-                        foreach (var block in grid.GetFatBlocks<MyCubeBlock>())
+                        foreach (var block in GetConstructBlocks(grid))
                         {
                             if (block is Sandbox.ModAPI.Ingame.IMyProgrammableBlock pb &&
                                 (pb.CustomName ?? "").IndexOf(PbName, StringComparison.OrdinalIgnoreCase) >= 0)
