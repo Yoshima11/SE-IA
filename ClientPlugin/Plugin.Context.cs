@@ -188,10 +188,14 @@ namespace ClientPlugin
                     scored.Add((20, $"- Red Eléctrica [PowerSummary|Output:{totalOut:0.00}/{totalMax:0.00}MW|BatteryChargeIn:{totalIn:0.00}MW]"));
             }
 
+            bool hasTypeFilter = BlockMatchesTypeFilterForTerms(searchTerms);
+
             foreach (var b in grid.GetFatBlocks<MyCubeBlock>())
             {
                 var tb = b as IMyTerminalBlock;
                 if (tb == null || IsProtectedPb(b)) continue;
+
+                if (hasTypeFilter && !BlockMatchesTypeFilter(b, searchTerms)) continue;
 
                 string subtype = "";
                 try { subtype = b.BlockDefinition.Id.SubtypeName ?? ""; } catch { }
@@ -291,70 +295,126 @@ namespace ClientPlugin
             {
                 float hp = (b.SlimBlock.Integrity / b.SlimBlock.MaxIntegrity) * 100f;
                 string status = b.IsFunctional ? "DAMAGED" : "BROKEN/INCOMPLETE";
-                state += $"|{status} (Integrity:{hp:0}%)";
+                state += $"|{status}(Integrity:{hp:0}%)";
             }
             return state;
         }
 
         private static string GetBaseBlockState(MyCubeBlock b, string subtype)
         {
+            // ----------------------------------------------------------------
+            // Luces: Color, Intensity, Radius, BlinkInterval
+            // ----------------------------------------------------------------
+            if (b is IMyLightingBlock light)
+            {
+                var c = light.Color;
+                float r = c.R / 255f, g = c.G / 255f, bl = c.B / 255f;
+                string blink = light.BlinkIntervalSeconds > 0f
+                    ? $"Blink:{light.BlinkIntervalSeconds:0.##}s"
+                    : "Blink:0";
+                return $"Light|{(light.Enabled ? "ON" : "OFF")}|Color:{r:0.##},{g:0.##},{bl:0.##}|Intensity:{light.Intensity:0.##}|Radius:{light.Radius:0.##}|{blink}";
+            }
+
+            // ----------------------------------------------------------------
+            // Thrusters
+            // ----------------------------------------------------------------
+            if (b is IMyThrust thrust)
+            {
+                string over = thrust.ThrustOverridePercentage > 0f
+                    ? $"Override:{(thrust.ThrustOverridePercentage * 100f):0}%"
+                    : "Override:0%";
+                return $"Thrust|{(thrust.Enabled ? "ON" : "OFF")}|{over}";
+            }
+
+            // ----------------------------------------------------------------
+            // Pistones
+            // ----------------------------------------------------------------
+            if (b is IMyPistonBase piston)
+            {
+                return $"Piston|{(piston.Enabled ? "ON" : "OFF")}|Vel:{piston.Velocity:0.##}|Pos:{piston.CurrentPosition:0.##}|Limits:{piston.MinLimit:0.##}-{piston.MaxLimit:0.##}";
+            }
+
+            // ----------------------------------------------------------------
+            // Rotores
+            // ----------------------------------------------------------------
+            if (b is IMyMotorStator rotor)
+            {
+                return $"Rotor|Angle:{rotor.Angle:0.##}|Lock:{(rotor.RotorLock ? "True" : "False")}|Torque:{rotor.Torque:0.##}";
+            }
+
+            // ----------------------------------------------------------------
+            // Puertas
+            // ----------------------------------------------------------------
+            if (b is IMyDoor door)
+            {
+                return $"Door|{door.Status}|Open:{(door.OpenRatio * 100f):0}%";
+            }
+
+            // ----------------------------------------------------------------
+            // Conectores
+            // ----------------------------------------------------------------
+            if (b is IMyShipConnector conn)
+            {
+                return $"Connector|{conn.Status}";
+            }
+
+            // ----------------------------------------------------------------
+            // Trenes de aterrizaje
+            // ----------------------------------------------------------------
+            if (b is IMyLandingGear gear)
+            {
+                return $"LandingGear|{(gear.IsLocked ? "Locked" : "Unlocked")}|AutoLock:{(gear.AutoLock ? "True" : "False")}";
+            }
+
+            // ----------------------------------------------------------------
+            // Tanques de gas
+            // ----------------------------------------------------------------
+            if (b is IMyGasTank tank)
+            {
+                string gasType = subtype.IndexOf("Hydrogen", StringComparison.OrdinalIgnoreCase) >= 0 ? "H2Tank" : "O2Tank";
+                return $"{gasType}|{(tank.FilledRatio * 100f):0}%|{(tank.Enabled ? "ON" : "OFF")}|Stockpile:{(tank.Stockpile ? "True" : "False")}";
+            }
+
+            // ----------------------------------------------------------------
+            // Baterías
+            // ----------------------------------------------------------------
             if (b is IMyBatteryBlock batt)
             {
                 float pct = batt.MaxStoredPower > 0f ? (batt.CurrentStoredPower / batt.MaxStoredPower) * 100f : 0f;
-                return $"Battery|{pct:0}%|{batt.ChargeMode}";
+                return $"Battery|{pct:0}%|{batt.ChargeMode}|In:{batt.CurrentInput:0.##}MW|Out:{batt.CurrentOutput:0.##}MW";
             }
 
+            // ----------------------------------------------------------------
+            // Reactores
+            // ----------------------------------------------------------------
             if (b is IMyReactor reactor)
             {
-                string state = reactor.Enabled ? "ON" : "OFF";
-                return $"Reactor|{state}|Out:{reactor.CurrentOutput:0.00}/{reactor.MaxOutput:0.00}MW";
+                return $"Reactor|{(reactor.Enabled ? "ON" : "OFF")}|Out:{reactor.CurrentOutput:0.##}/{reactor.MaxOutput:0.##}MW";
             }
 
+            // ----------------------------------------------------------------
+            // Paneles solares
+            // ----------------------------------------------------------------
             if (b is IMySolarPanel solar)
+            {
                 return $"SolarPanel|Out:{solar.CurrentOutput * 1000f:0}/{solar.MaxOutput * 1000f:0}kW";
+            }
 
-            if (b is IMyPowerProducer powerProd && !(b is IMyBatteryBlock))
+            // ----------------------------------------------------------------
+            // Otras fuentes de energía (turbinas, H2 engines)
+            // ----------------------------------------------------------------
+            if (b is IMyPowerProducer powerProd)
             {
                 string kind = subtype.IndexOf("Wind", StringComparison.OrdinalIgnoreCase) >= 0 ? "WindTurbine"
                             : subtype.IndexOf("Hydrogen", StringComparison.OrdinalIgnoreCase) >= 0 ? "H2Engine"
                             : "Generator";
-                string state = (b is IMyFunctionalBlock fn && !fn.Enabled) ? "OFF" : "ON";
-                return $"{kind}|{state}|Out:{powerProd.CurrentOutput:0.00}/{powerProd.MaxOutput:0.00}MW";
+                string st = (b is IMyFunctionalBlock fn && !fn.Enabled) ? "OFF" : "ON";
+                return $"{kind}|{st}|Out:{powerProd.CurrentOutput:0.##}/{powerProd.MaxOutput:0.##}MW";
             }
 
-            if (b is IMyDoor door)
-                return $"Door|{door.Status}|{(door.Enabled ? "ON" : "OFF")}";
-
-            if (b is IMyShipConnector conn)
-                return $"Connector|{conn.Status}";
-
-            if (b is IMyLandingGear gear)
-                return $"LandingGear|{gear.LockMode}";
-
-            if (b is IMyThrust thrust)
-                return $"Thrust|{(thrust.Enabled ? $"ON/{thrust.ThrustOverridePercentage * 100f:0}%" : "OFF")}";
-
-            if (b is IMyLightingBlock light)
-                return $"Light|{(light.Enabled ? "ON" : "OFF")}";
-
-            if (b is IMyGasTank tank)
-            {
-                string gasType = subtype.IndexOf("Hydrogen", StringComparison.OrdinalIgnoreCase) >= 0 ? "H2Tank" : "O2Tank";
-                string stockpile = tank.Stockpile ? "|Stockpile" : "";
-                return $"{gasType}|{(tank.FilledRatio * 100):0}%{stockpile}|{(tank.Enabled ? "ON" : "OFF")}";
-            }
-
-            if (b is IMyGasGenerator gen)
-                return $"O2H2Gen|{(gen.Enabled ? "ON" : "OFF")}";
-
-            if (b is IMyAirVent vent)
-            {
-                if (!vent.CanPressurize)
-                    return $"AirVent|Depressurized/Leak|{(vent.Enabled ? "ON" : "OFF")}";
-                string mode = vent.Depressurize ? "Depressurize" : "Pressurize";
-                return $"AirVent|{(vent.GetOxygenLevel() * 100f):0}%|{mode}";
-            }
-
+            // ----------------------------------------------------------------
+            // Refinerías y ensambladores
+            // ----------------------------------------------------------------
             if (b is IMyRefinery refinery)
             {
                 string status = !refinery.Enabled ? "OFF" : (refinery.IsProducing ? "Refining" : "Idle");
@@ -364,16 +424,32 @@ namespace ClientPlugin
             if (b is IMyAssembler assembler)
             {
                 string status = !assembler.Enabled ? "OFF" : (assembler.IsProducing ? "Building" : "Idle");
-                string mode = assembler.Mode == MyAssemblerMode.Disassembly ? "|Disassemble" : "";
+                string mode = assembler.Mode == MyAssemblerMode.Disassembly ? "|Disassemble" : "|Assemble";
                 return $"Assembler|{status}{mode}";
             }
 
-            if (b is IMyOreDetector detector)
-                return $"OreDetector|{(detector.Enabled ? "ON" : "OFF")}";
+            // ----------------------------------------------------------------
+            // Generadores O2/H2
+            // ----------------------------------------------------------------
+            if (b is IMyGasGenerator gen)
+            {
+                return $"O2H2Gen|{(gen.Enabled ? "ON" : "OFF")}";
+            }
 
-            if (b is IMyButtonPanel btn)
-                return $"ButtonPanel|{(btn.AnyoneCanUse ? "Public" : "Restricted")}";
+            // ----------------------------------------------------------------
+            // Ventiladores de aire
+            // ----------------------------------------------------------------
+            if (b is IMyAirVent vent)
+            {
+                if (!vent.CanPressurize)
+                    return $"AirVent|Leak|{(vent.Enabled ? "ON" : "OFF")}";
+                string mode = vent.Depressurize ? "Depressurize" : "Pressurize";
+                return $"AirVent|{(vent.GetOxygenLevel() * 100f):0}%|{mode}|CanPressurize:True";
+            }
 
+            // ----------------------------------------------------------------
+            // Contenedores de carga
+            // ----------------------------------------------------------------
             if (b is IMyCargoContainer && b.HasInventory)
             {
                 var inv = b.GetInventory(0);
@@ -382,10 +458,29 @@ namespace ClientPlugin
                     float maxVol = (float)inv.MaxVolume;
                     float curVol = (float)inv.CurrentVolume;
                     float pct = maxVol > 0f ? (curVol / maxVol) * 100f : 0f;
-                    return $"Cargo|{pct:0}% ({curVol * 1000f:0}/{maxVol * 1000f:0}L)";
+                    return $"Cargo|{pct:0}%|Vol:{curVol * 1000f:0}/{maxVol * 1000f:0}L";
                 }
             }
 
+            // ----------------------------------------------------------------
+            // Detectores de mineral
+            // ----------------------------------------------------------------
+            if (b is IMyOreDetector detector)
+            {
+                return $"OreDetector|{(detector.Enabled ? "ON" : "OFF")}";
+            }
+
+            // ----------------------------------------------------------------
+            // Botoneras
+            // ----------------------------------------------------------------
+            if (b is IMyButtonPanel btn)
+            {
+                return $"ButtonPanel|{(btn.AnyoneCanUse ? "Public" : "Restricted")}";
+            }
+
+            // ----------------------------------------------------------------
+            // Bloques funcionales genéricos
+            // ----------------------------------------------------------------
             if (b is IMyFunctionalBlock func)
             {
                 string st = !b.IsFunctional ? "BROKEN" : (func.Enabled ? "ON" : "OFF");
@@ -393,7 +488,85 @@ namespace ClientPlugin
                 return $"{shortType}|{st}";
             }
 
+            // ----------------------------------------------------------------
+            // Fallback
+            // ----------------------------------------------------------------
             return string.IsNullOrEmpty(subtype) ? "Terminal" : subtype;
+        }
+
+        private static bool BlockMatchesTypeFilterForTerms(HashSet<string> searchTerms)
+        {
+            return searchTerms.Contains("light") || searchTerms.Contains("luz") || searchTerms.Contains("foco") ||
+                   searchTerms.Contains("piston") ||
+                   searchTerms.Contains("rotor") ||
+                   searchTerms.Contains("door") || searchTerms.Contains("puerta") ||
+                   searchTerms.Contains("connector") || searchTerms.Contains("conector") ||
+                   searchTerms.Contains("thrust") || searchTerms.Contains("propulsor") ||
+                   searchTerms.Contains("battery") || searchTerms.Contains("bateria") ||
+                   searchTerms.Contains("tank") || searchTerms.Contains("tanque") ||
+                   searchTerms.Contains("reactor") ||
+                   searchTerms.Contains("solar") ||
+                   searchTerms.Contains("turret") || searchTerms.Contains("torreta") ||
+                   searchTerms.Contains("gear") || searchTerms.Contains("tren") ||
+                   searchTerms.Contains("assembler") || searchTerms.Contains("ensamblador") ||
+                   searchTerms.Contains("refinery") || searchTerms.Contains("refineria") ||
+                   searchTerms.Contains("cargo") || searchTerms.Contains("contenedor");
+        }
+
+        private static bool BlockMatchesTypeFilter(MyCubeBlock b, HashSet<string> searchTerms)
+        {
+            if (searchTerms.Contains("light") || searchTerms.Contains("luz") || searchTerms.Contains("foco"))
+                return b is IMyLightingBlock;
+            if (searchTerms.Contains("piston"))
+                return b is IMyPistonBase;
+            if (searchTerms.Contains("rotor"))
+                return b is IMyMotorStator;
+            if (searchTerms.Contains("door") || searchTerms.Contains("puerta"))
+                return b is IMyDoor;
+            if (searchTerms.Contains("connector") || searchTerms.Contains("conector"))
+                return b is IMyShipConnector;
+            if (searchTerms.Contains("thrust") || searchTerms.Contains("propulsor"))
+                return b is IMyThrust;
+            if (searchTerms.Contains("gyro") || searchTerms.Contains("giroscopio"))
+                return b is IMyGyro;
+            if (searchTerms.Contains("battery") || searchTerms.Contains("bateria"))
+                return b is IMyBatteryBlock;
+            if (searchTerms.Contains("tank") || searchTerms.Contains("tanque"))
+                return b is IMyGasTank;
+            if (searchTerms.Contains("reactor"))
+                return b is IMyReactor || b is IMyPowerProducer;
+            if (searchTerms.Contains("solar"))
+                return b is IMySolarPanel;
+            if (searchTerms.Contains("turret") || searchTerms.Contains("torreta") ||
+                searchTerms.Contains("gatling") || searchTerms.Contains("missile") || searchTerms.Contains("rocket"))
+                return b is IMyLargeTurretBase || b is IMySmallGatlingGun || b is IMySmallMissileLauncher;
+            if (searchTerms.Contains("gear") || searchTerms.Contains("tren"))
+                return b is IMyLandingGear;
+            if (searchTerms.Contains("assembler") || searchTerms.Contains("ensamblador"))
+                return b is IMyAssembler;
+            if (searchTerms.Contains("refinery") || searchTerms.Contains("refineria"))
+                return b is IMyRefinery;
+            if (searchTerms.Contains("cargo") || searchTerms.Contains("contenedor"))
+                return b is IMyCargoContainer;
+            if (searchTerms.Contains("drill") || searchTerms.Contains("taladro"))
+                return b is IMyShipDrill;
+            if (searchTerms.Contains("welder") || searchTerms.Contains("soldador"))
+                return b is IMyShipWelder;
+            if (searchTerms.Contains("grinder") || searchTerms.Contains("amoladora"))
+                return b is IMyShipGrinder;
+            if (searchTerms.Contains("timer") || searchTerms.Contains("temporizador"))
+                return b is IMyTimerBlock;
+            if (searchTerms.Contains("vent") || searchTerms.Contains("ventilador"))
+                return b is IMyAirVent;
+            if (searchTerms.Contains("lcd") || searchTerms.Contains("pantalla"))
+                return b is IMyTextPanel;
+            if (searchTerms.Contains("antenna") || searchTerms.Contains("antena"))
+                return b is IMyRadioAntenna;
+            if (searchTerms.Contains("beacon") || searchTerms.Contains("baliza"))
+                return b is IMyBeacon;
+            if (searchTerms.Contains("generator") || searchTerms.Contains("generador"))
+                return b is IMyGasGenerator;
+            return true; // sin filtro de tipo
         }
 
         private static string RemoveAccents(string text)

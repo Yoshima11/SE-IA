@@ -352,9 +352,6 @@ namespace ClientPlugin
 
         private string AnswerQuery(string question, MyCubeGrid grid)
         {
-            var local = TryAnswerLocalQuery(question, grid);
-            if (local != null) return local;
-
             var lower = (question ?? "").ToLowerInvariant();
             if (lower.Contains("batería") || lower.Contains("bateria") || lower.Contains("battery"))
             {
