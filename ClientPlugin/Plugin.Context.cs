@@ -33,6 +33,16 @@ namespace ClientPlugin
         };
         private static readonly Dictionary<string, string[]> KeywordSynonyms = new()
         {
+
+            ["cola"] = new[] { "assembler", "refinery" },
+            ["encola"] = new[] { "assembler" },
+            ["encolar"] = new[] { "assembler" },
+            ["cabina"] = new[] { "cockpit", "seat" },
+            ["cabinas"] = new[] { "cockpit", "seat" },
+            ["asiento"] = new[] { "cockpit", "seat" },
+            ["asientos"] = new[] { "cockpit", "seat" },
+            ["taquilla"] = new[] { "locker", "armory", "cargo", "inventory" },
+            ["armario"] = new[] { "locker", "armory", "cargo", "inventory" },
             ["ventilador"] = new[] { "vent" },
             ["ventiladores"] = new[] { "vent" },
             ["respiradero"] = new[] { "vent" },
@@ -368,7 +378,8 @@ namespace ClientPlugin
             if (b is IMyGasTank tank)
             {
                 string gasType = subtype.IndexOf("Hydrogen", StringComparison.OrdinalIgnoreCase) >= 0 ? "H2Tank" : "O2Tank";
-                return $"{gasType}|{(tank.FilledRatio * 100f):0}%|{(tank.Enabled ? "ON" : "OFF")}|Stockpile:{(tank.Stockpile ? "1" : "0")}";
+                double curL = tank.Capacity * tank.FilledRatio;
+                return $"{gasType}|{(tank.FilledRatio * 100f):0}%({curL:0}/{tank.Capacity:0}L)|{(tank.Enabled ? "ON" : "OFF")}|Stockpile:{(tank.Stockpile ? "1" : "0")}";
             }
             if (b is IMyBatteryBlock batt)
             {
@@ -391,9 +402,12 @@ namespace ClientPlugin
                 return $"Refinery|{(!refinery.Enabled ? "OFF" : (refinery.IsProducing ? "Refining" : "Idle"))}";
             if (b is IMyAssembler assembler)
             {
+                string kind = subtype.IndexOf("SurvivalKit", StringComparison.OrdinalIgnoreCase) >= 0 ? "SurvivalKit"
+                            : subtype.IndexOf("Basic", StringComparison.OrdinalIgnoreCase) >= 0 ? "BasicAssembler"
+                            : "Assembler";
                 string status = !assembler.Enabled ? "OFF" : (assembler.IsProducing ? "Building" : "Idle");
                 string mode = assembler.Mode == MyAssemblerMode.Disassembly ? "|Disassemble" : "|Assemble";
-                return $"Assembler|{status}{mode}";
+                return $"{kind}|{status}{mode}";
             }
             if (b is IMyGasGenerator gen)
                 return $"O2H2Gen|{(gen.Enabled ? "ON" : "OFF")}";
@@ -401,17 +415,8 @@ namespace ClientPlugin
                 return !vent.CanPressurize
                     ? $"AirVent|Leak|{(vent.Enabled ? "ON" : "OFF")}"
                     : $"AirVent|{(vent.GetOxygenLevel() * 100f):0}%|{(vent.Depressurize ? "Depressurize" : "Pressurize")}";
-            if (b is IMyCargoContainer && b.HasInventory)
-            {
-                var inv = b.GetInventory(0);
-                if (inv != null)
-                {
-                    float maxVol = (float)inv.MaxVolume;
-                    float curVol = (float)inv.CurrentVolume;
-                    float pct = maxVol > 0f ? (curVol / maxVol) * 100f : 0f;
-                    return $"Cargo|{pct:0}%";
-                }
-            }
+            if (b is IMyCargoContainer)
+                return "Cargo";
             if (b is IMyJumpDrive jump)
                 return $"JumpDrive|{(jump.Enabled ? "ON" : "OFF")}|Charge:{(jump.CurrentStoredPower / Math.Max(0.01f, jump.MaxStoredPower) * 100f):0}%";
             if (b is IMyOreDetector detector)
@@ -615,6 +620,8 @@ namespace ClientPlugin
             if (searchTerms.Contains("beacon") || searchTerms.Contains("baliza")) return b is IMyBeacon;
             if (searchTerms.Contains("generator") || searchTerms.Contains("generador")) return b is IMyGasGenerator;
             if (searchTerms.Contains("jump")) return b is IMyJumpDrive;
+            if (searchTerms.Contains("cockpit") || searchTerms.Contains("seat")) return b is IMyShipController;
+            if (searchTerms.Contains("locker") || searchTerms.Contains("armory")) return b.HasInventory && !(b is IMyCargoContainer);
             return true;
         }
 
@@ -644,6 +651,8 @@ namespace ClientPlugin
                    terms.Contains("antenna") || terms.Contains("antena") ||
                    terms.Contains("beacon") || terms.Contains("baliza") ||
                    terms.Contains("generator") || terms.Contains("generador") ||
+                   terms.Contains("cockpit") || terms.Contains("seat") ||
+                   terms.Contains("locker") || terms.Contains("armory") ||
                    terms.Contains("jump");
         }
 
@@ -662,17 +671,6 @@ namespace ClientPlugin
                     foreach (var s in syns) terms.Add(s);
             }
             return terms;
-        }
-
-        private static string GetCompactBlockState(MyCubeBlock b, string subtype)
-        {
-            string state = GetBaseBlockState(b, subtype);
-            if (b.SlimBlock != null && !b.SlimBlock.IsFullIntegrity)
-            {
-                float hp = (b.SlimBlock.Integrity / b.SlimBlock.MaxIntegrity) * 100f;
-                state += $"|{(b.IsFunctional ? "DMG" : "BROKEN")}:{hp:0}%";
-            }
-            return state;
         }
 
         private static string RemoveAccents(string text) =>
@@ -716,6 +714,166 @@ namespace ClientPlugin
                 foreach (var b in g.GetFatBlocks<MyCubeBlock>())
                     if (visitedBlocks.Add(b.EntityId)) yield return b;
             }
+        }
+
+        private string InspectBlockSchemaAndValues(MyCubeGrid grid, string rawBlock)
+        {
+            var block = FindBlockByCodeOrName(grid, rawBlock);
+            if (block == null) return $"Block '{rawBlock}' not found.";
+
+            var tb = block as Sandbox.ModAPI.IMyTerminalBlock;
+            if (tb == null) return $"Block '{rawBlock}' is not a terminal block.";
+
+            string label = string.IsNullOrEmpty(tb.CustomName) ? block.BlockDefinition.Id.SubtypeName : tb.CustomName;
+            var sb = new StringBuilder();
+            sb.Append($"Inspect '{label}' ({block.BlockDefinition.Id.SubtypeName}): ");
+
+            var props = new List<Sandbox.ModAPI.Interfaces.ITerminalProperty>();
+            tb.GetProperties(props);
+            var propStrings = new List<string>();
+            foreach (var p in props)
+            {
+                try
+                {
+                    if (p.TypeName == "Boolean")
+                    {
+                        var bp = p as Sandbox.ModAPI.Interfaces.ITerminalProperty<bool>;
+                        if (bp != null) propStrings.Add($"{p.Id}={bp.GetValue(tb)}");
+                    }
+                    else if (p.TypeName == "Float")
+                    {
+                        var fp = p as Sandbox.ModAPI.Interfaces.ITerminalProperty<float>;
+                        if (fp != null)
+                        {
+                            float val = fp.GetValue(tb);
+                            float min = fp.GetMinimum(tb);
+                            float max = fp.GetMaximum(tb);
+                            propStrings.Add($"{p.Id}={val:0.##}({min:0.#}..{max:0.#})");
+                        }
+                    }
+                    else if (p.TypeName == "Color")
+                    {
+                        var cp = p as Sandbox.ModAPI.Interfaces.ITerminalProperty<VRageMath.Color>;
+                        if (cp != null)
+                        {
+                            var c = cp.GetValue(tb);
+                            propStrings.Add($"{p.Id}={c.R},{c.G},{c.B}");
+                        }
+                    }
+                }
+                catch { }
+            }
+            if (propStrings.Count > 0)
+                sb.Append("Props=[" + string.Join(", ", propStrings) + "] ");
+
+            var actions = new List<Sandbox.ModAPI.Interfaces.ITerminalAction>();
+            tb.GetActions(actions);
+            var actNames = actions.Select(a => a.Id).Where(id => !string.IsNullOrEmpty(id)).Take(20).ToList();
+            if (actNames.Count > 0)
+                sb.Append("Cmds=[" + string.Join(", ", actNames) + "]");
+
+            return sb.ToString();
+        }
+
+        private string InspectBlockInventory(MyCubeGrid grid, string rawBlock)
+        {
+            var blocks = new List<MyCubeBlock>();
+            if (string.IsNullOrWhiteSpace(rawBlock) || rawBlock.Equals("ALL", StringComparison.OrdinalIgnoreCase) || rawBlock == "0")
+            {
+                blocks.AddRange(GetConstructBlocks(grid).Where(b => b.HasInventory));
+            }
+            else
+            {
+                var single = FindBlockByCodeOrName(grid, rawBlock);
+                if (single == null) return $"Block '{rawBlock}' not found.";
+                if (!single.HasInventory) return $"Block '{rawBlock}' has no inventory.";
+                blocks.Add(single);
+            }
+
+            var totals = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+            double totalCurL = 0, totalMaxL = 0, totalMassKg = 0;
+            foreach (var b in blocks)
+            {
+                for (int invIdx = 0; invIdx < b.InventoryCount; invIdx++)
+                {
+                    var inv = b.GetInventory(invIdx);
+                    if (inv == null) continue;
+                    totalCurL += (double)inv.CurrentVolume * 1000.0;
+                    totalMaxL += (double)inv.MaxVolume * 1000.0;
+                    totalMassKg += (double)inv.CurrentMass;
+                    for (int i = 0; i < inv.ItemCount; i++)
+                    {
+                        var it = inv.GetItemAt(i);
+                        if (it == null) continue;
+                        string typeClean = it.Value.Type.TypeId.ToString().Replace("MyObjectBuilder_", "");
+                        string key = $"{it.Value.Type.SubtypeId}({typeClean})";
+                        totals[key] = totals.TryGetValue(key, out double cur) ? cur + (double)it.Value.Amount : (double)it.Value.Amount;
+                    }
+                }
+            }
+
+            if (totals.Count == 0)
+                return $"Inventory ({rawBlock}): empty.";
+
+            var top = totals.OrderByDescending(kv => kv.Value)
+                            .Take(25)
+                            .Select(kv => $"{kv.Key}:{kv.Value:0.##}");
+            string metrics = totalMaxL > 0 ? $" [Vol:{totalCurL:0}/{totalMaxL:0}L|Mass:{totalMassKg:0}kg]" : "";
+            return $"Inventory ({rawBlock}){metrics}: {string.Join(", ", top)}";
+        }
+
+        private static string FormatInventoryMetrics(MyCubeBlock b)
+        {
+            if (b == null || !b.HasInventory || b.InventoryCount <= 0) return "";
+
+            if (b.InventoryCount == 1)
+            {
+                var inv = b.GetInventory(0);
+                if (inv == null) return "";
+                float maxL = (float)inv.MaxVolume * 1000f;
+                if (maxL <= 0f) return "";
+                float curL = (float)inv.CurrentVolume * 1000f;
+                float massKg = (float)inv.CurrentMass;
+                float pct = (curL / maxL) * 100f;
+                return $"|Inv:{pct:0}%({curL:0}/{maxL:0}L,{massKg:0}kg)";
+            }
+
+            // Bloques con 2 inventarios (Refinerías, Ensambladores, Survival Kit): In (0) y Out (1)
+            var invIn = b.GetInventory(0);
+            var invOut = b.GetInventory(1);
+            var parts = new List<string>();
+            float totalMass = 0f;
+
+            if (invIn != null && (float)invIn.MaxVolume > 0f)
+            {
+                float curIn = (float)invIn.CurrentVolume * 1000f;
+                float maxIn = (float)invIn.MaxVolume * 1000f;
+                totalMass += (float)invIn.CurrentMass;
+                parts.Add($"In:{curIn:0}/{maxIn:0}L");
+            }
+            if (invOut != null && (float)invOut.MaxVolume > 0f)
+            {
+                float curOut = (float)invOut.CurrentVolume * 1000f;
+                float maxOut = (float)invOut.MaxVolume * 1000f;
+                totalMass += (float)invOut.CurrentMass;
+                parts.Add($"Out:{curOut:0}/{maxOut:0}L");
+            }
+
+            if (parts.Count == 0) return "";
+            return $"|Inv({string.Join(",", parts)},{totalMass:0}kg)";
+        }
+
+        private static string GetCompactBlockState(MyCubeBlock b, string subtype)
+        {
+            string state = GetBaseBlockState(b, subtype);
+            state += FormatInventoryMetrics(b);
+
+            if (b.SlimBlock != null && !b.SlimBlock.IsFullIntegrity)
+            {
+                float hp = (b.SlimBlock.Integrity / b.SlimBlock.MaxIntegrity) * 100f;
+                state += $"|{(b.IsFunctional ? "DMG" : "BROKEN")}:{hp:0}%";
+            }
+            return state;
         }
     }
 }

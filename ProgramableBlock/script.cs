@@ -1078,7 +1078,9 @@ private void HandleProduce(string[] p, bool disassemble)
         GridTerminalSystem.GetBlocksOfType<IMyAssembler>(list, b => Me.IsSameConstructAs(b));
         foreach (var a in list)
         {
-            if (a.BlockDefinition.SubtypeName.IndexOf("SurvivalKit", StringComparison.OrdinalIgnoreCase) < 0)
+            string sub = a.BlockDefinition.SubtypeName;
+            if (sub.IndexOf("SurvivalKit", StringComparison.OrdinalIgnoreCase) < 0 &&
+                sub.IndexOf("Basic", StringComparison.OrdinalIgnoreCase) < 0)
             {
                 assembler = a;
                 break;
@@ -1101,6 +1103,20 @@ private void HandleProduce(string[] p, bool disassemble)
     {
         Reply("ERR", $"Blueprint inválido: '{bpName}'");
         return;
+    }
+    if (!assembler.CanUseBlueprint(bpId))
+    {
+        var allAsm = new List<IMyAssembler>();
+        GridTerminalSystem.GetBlocksOfType<IMyAssembler>(allAsm, b => Me.IsSameConstructAs(b) && b.CanUseBlueprint(bpId));
+        if (allAsm.Count > 0)
+        {
+            assembler = allAsm[0];
+        }
+        else
+        {
+            Reply("ERR", $"Ningún ensamblador de la nave puede fabricar '{bpName}'");
+            return;
+        }
     }
 
     try

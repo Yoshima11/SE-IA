@@ -36,7 +36,7 @@ namespace ClientPlugin
         private class Order { public string Text; public string TargetGrid; }
         private readonly ConcurrentQueue<Order> _inputQueue = new();
         private readonly ConcurrentQueue<(string text, string targetGrid)> _outputQueue = new();
-        private readonly ConcurrentQueue<(string planJson, string orderText, string targetGrid)> _planQueue = new();
+        private readonly ConcurrentQueue<(string planJson, string orderText, string targetGrid, int step, string observations)> _planQueue = new();
 
         private bool _inferenceBusy;
         private bool _chatSubscribed;
@@ -152,6 +152,7 @@ namespace ClientPlugin
                         _inferenceBusy = true;
                         string blocksList = grid != null ? BuildBlocksList(grid, text) : "";
 
+
                         Task.Run(() =>
                         {
                             try
@@ -161,7 +162,7 @@ namespace ClientPlugin
                                 _ordersWithValidJson++;
                                 DetectHallucination(planJson);
                                 Dbg($"[planner] {planJson}");
-                                _planQueue.Enqueue((planJson, text, gridName));
+                                _planQueue.Enqueue((planJson, text, gridName, 1, ""));
                             }
                             catch (Exception ex) { Dbg("ERROR task: " + ex); }
                             finally { _inferenceBusy = false; }
@@ -178,16 +179,48 @@ namespace ClientPlugin
                         continue;
                     }
 
+                    // Detectar si el LLM pidió un paso de inspección (ReAct)
+                    var newObs = TryExecuteInspectActions(plan.planJson, grid);
+                    if (newObs.Count > 0 && plan.step < 3 && !_inferenceBusy)
+                    {
+                        string combinedObs = string.IsNullOrWhiteSpace(plan.observations)
+                            ? string.Join("\n", newObs)
+                            : plan.observations + "\n" + string.Join("\n", newObs);
+
+                        Dbg($"[react] Paso {plan.step} -> Observación: {string.Join(" | ", newObs)}");
+
+                        _inferenceBusy = true;
+                        string blocksList = BuildBlocksList(grid, plan.orderText);
+                        long gridId = grid.EntityId;
+                        int nextStep = plan.step + 1;
+
+                        Task.Run(() =>
+                        {
+                            try
+                            {
+                                string nextJson = PlanActions(plan.orderText, blocksList, gridId, combinedObs);
+                                _lastPlanJson = nextJson;
+                                Dbg($"[planner step {nextStep}] {nextJson}");
+                                _planQueue.Enqueue((nextJson, plan.orderText, plan.targetGrid, nextStep, combinedObs));
+                            }
+                            catch (Exception ex) { Dbg("ERROR react task: " + ex); }
+                            finally { _inferenceBusy = false; }
+                        });
+                        continue;
+                    }
+
                     var immediateResults = ExecutePlan(plan.planJson, grid, out bool sentToPb);
                     _lastExecutionResult = string.Join(" | ", immediateResults);
-                    string summary = immediateResults.Count > 0
-                        ? $"{plan.planJson} -> {_lastExecutionResult}"
-                        : plan.planJson;
-                    RecordChatTurn(grid.EntityId, plan.orderText, summary);
+                    if (!sentToPb)
+                    {
+                        string summary = immediateResults.Count > 0
+                            ? $"{plan.planJson} -> {_lastExecutionResult}"
+                            : plan.planJson;
+                        RecordChatTurn(grid.EntityId, plan.orderText, summary);
+                    }
                     LogOrderSummary();
                     if (!sentToPb && immediateResults.Count > 0)
                         FormatAndShowResponse(immediateResults);
-                    if (!sentToPb) RecordChatTurn(grid.EntityId, plan.orderText, summary);
                 }
 
                 while (_outputQueue.TryDequeue(out var result))
@@ -200,6 +233,33 @@ namespace ClientPlugin
 
         private static string BuildChatMl(string system, string user) =>
             $"<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n";
+
+        private List<string> TryExecuteInspectActions(string json, MyCubeGrid grid)
+        {
+            var obs = new List<string>();
+            var actions = ParseMultipleJsons(json);
+            foreach (var a in actions)
+            {
+                var act = GetAction(a);
+                if (act == "INSPECT_BLOCK")
+                {
+                    var blk = Extract(a, "block");
+                    if (string.IsNullOrEmpty(blk) || blk == "0")
+                    {
+                        var arr = ExtractStringArray(a, "blocks");
+                        if (arr.Count > 0) blk = arr[0];
+                    }
+                    obs.Add(InspectBlockSchemaAndValues(grid, blk));
+                }
+                else if (act == "INSPECT_INVENTORY")
+                {
+                    var blk = Extract(a, "block");
+                    if (string.IsNullOrEmpty(blk) || blk == "0") blk = "ALL";
+                    obs.Add(InspectBlockInventory(grid, blk));
+                }
+            }
+            return obs;
+        }
 
         private void DumpGridsAndPbs()
         {

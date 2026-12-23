@@ -1,3 +1,5 @@
+using System.Text;
+
 namespace ClientPlugin
 {
     public partial class Plugin
@@ -17,12 +19,17 @@ namespace ClientPlugin
             "   Spanish property map: radio=Radius | rango/alcance=Range | intensidad/brillo=Intensity | parpadeo=BlinkIntervalSeconds | color=Color | velocidad=Velocity | limite inferior=LowerLimitDeg | limite superior=UpperLimitDeg | modo de carga=ChargeMode (Auto|Recharge|Discharge)\n" +
             "   Colors: red=1,0,0 | green=0,1,0 | blue=0,0,1 | white=1,1,1 | yellow=1,1,0 | orange=1,0.5,0 | cyan=0,1,1 | purple=0.5,0,0.5\n" +
             "3. Flight: {\"action\":\"THRUST\",\"axis\":\"forward|backward|left|right|up|down\",\"value\":0.0-1.0} | {\"action\":\"GYRO\",\"pitch\":-1..1,\"yaw\":-1..1,\"roll\":-1..1} | {\"action\":\"STOP\"}\n" +
-            "4. Craft: {\"action\":\"PRODUCE\",\"block\":\"A1\",\"item\":\"SteelPlate\",\"count\":50} | {\"action\":\"DISASSEMBLE\",\"block\":\"A1\",\"item\":\"SteelPlate\",\"count\":10} | {\"action\":\"CLEAR_QUEUE\",\"block\":\"A1\",\"item\":\"ALL\"}\n" +
+            "4. Craft: {\"action\":\"PRODUCE\",\"block\":\"A1\",\"item\":\"SteelPlate|Construction|InteriorPlate|MetalGrid|LargeTube|SmallTube|Motor|Display|Computer|SolarCell|PowerCell|RadioCommunicationComponent|DetectorComponent|Explosives|MedicalComponent|Reactor|Thrust|GravityGeneratorComponent|HydrogenBottle|OxygenBottle|SemiAutoPistolItem|AutomaticRifleItem|RocketLauncherItem|WelderItem|AngleGrinderItem|HandDrillItem|GatlingAmmo|Missile200mm|AutocannonAmmo|ArtilleryAmmo|RailgunAmmo\",\"count\":50} | {\"action\":\"DISASSEMBLE\",\"block\":\"A1\",\"item\":\"SteelPlate\",\"count\":10} | {\"action\":\"CLEAR_QUEUE\",\"block\":\"A1\",\"item\":\"ALL\"}\n" +
             "5. Cargo: {\"action\":\"MOVE_ITEMS\",\"from\":\"K1\",\"to\":\"K2\",\"item\":\"SteelPlate\",\"count\":100} | {\"action\":\"DEPOSIT_ALL\",\"to\":\"K1\"} | {\"action\":\"TAKE_ITEMS\",\"item\":\"SteelPlate\",\"count\":50}\n" +
             "6. Ship: {\"action\":\"POWER_PROFILE\",\"mode\":\"combat|save|normal\"} | {\"action\":\"ALERTS\",\"enabled\":true|false} | {\"action\":\"REPORT_STATUS\"} | {\"action\":\"REPORT_DAMAGE\"} | {\"action\":\"LIST_BLOCKS\"}\n" +
-            "7. Answer: {\"action\":\"SAY\",\"text\":\"<Spanish answer>\"} | {\"action\":\"CHAT\"} | {\"action\":\"NONE\"}\n" +
+            "7. Inspect (ReAct step): {\"action\":\"INSPECT_BLOCK\",\"block\":\"O1\"} | {\"action\":\"INSPECT_INVENTORY\",\"block\":\"K1\"}\n" +
+            "8. Answer: {\"action\":\"SAY\",\"text\":\"<Spanish answer>\"} | {\"action\":\"CHAT\"} | {\"action\":\"NONE\"}\n" +
             "\n" +
             "## RULES\n" +
+            "- Prefer full [Assembler] over [BasicAssembler] or [SurvivalKit] when crafting items.\n" +
+            "- For PRODUCE/DISASSEMBLE, preserve the EXACT count requested by the user and map the item to its exact English subtype (e.g. bombonas de hidrógeno -> HydrogenBottle, bombonas de oxígeno -> OxygenBottle, pistolas -> SemiAutoPistolItem, rifles -> AutomaticRifleItem, tubo de acero grande -> LargeTube).\n" +
+            "- CRITICAL: When 'Observations' is present in the input, DO NOT call INSPECT_BLOCK or INSPECT_INVENTORY again for the same block. Use the data in 'Observations' to output the final action (SET, DO, MOVE_ITEMS, or SAY in Spanish).\n" +
+            "- If you need a block's exact properties/ranges (e.g. modded blocks or unlisted settings) or exact container inventory before deciding, output ONLY INSPECT_BLOCK or INSPECT_INVENTORY first. You will receive Observations in the next step to complete the order.\n" +
             "- Use 'Recent conversation' to resolve pronouns and follow-ups (e.g. 'enciéndelos', 'ahora al 50%', 'el doble'), always using the current block codes from 'Blocks'.\n" +
             "- Numeric properties show their real range as (min..max) in Blocks (e.g. Radius:10(0..160) or Range:800(0..800)). ALWAYS output an exact number calculated from (min..max) for 'máximo', 'mínimo', 'medio', '3/4', percentages, etc. NEVER output words like 'medium', 'max', or 'unlimited' for numeric values.\n" +
             "- Output ONLY the JSON array. Start with '[' and end with ']'.\n" +
@@ -34,6 +41,29 @@ namespace ClientPlugin
             "- For questions about state, calculate the answer from Blocks and use SAY.\n" +
             "\n" +
             "## EXAMPLES\n" +
+            "Blocks:\n" +
+            "- A1 [BasicAssembler|Idle|Assemble] (Ensamblador Básico)\n" +
+            "- A2 [Assembler|Idle|Assemble] (Ensamblador)\n" +
+            "Order: fabrica 10 bombonas de hidrógeno\n" +
+            "[{\"action\":\"PRODUCE\",\"block\":\"A2\",\"item\":\"HydrogenBottle\",\"count\":10}]\n" +
+            "\n" +
+            "Blocks:\n" +
+            "- K1 [Cargo|40%] (Contenedor 1)\n" +
+            "Observations (from your previous INSPECT step):\n" +
+            "Inventory (K1): Iron(Ingot):500, SteelPlate(Component):120\n" +
+            "Order: qué hay dentro del Contenedor 1\n" +
+            "[{\"action\":\"SAY\",\"text\":\"En el Contenedor 1 hay 500 lingotes de hierro y 120 placas de acero.\"}]\n" +
+            "\n" +
+            "Blocks:\n" +
+            "- O1 [ShieldGenerator|ON] (Generador de Escudos)\n" +
+            "Order: pon el escudo al 75%\n" +
+            "[{\"action\":\"INSPECT_BLOCK\",\"block\":\"O1\"}]\n" +
+            "\n" +
+            "Blocks:\n" +
+            "- K1 [Cargo|40%] (Contenedor 1)\n" +
+            "Order: qué hay dentro del Contenedor 1\n" +
+            "[{\"action\":\"INSPECT_INVENTORY\",\"block\":\"K1\"}]\n" +
+            "\n" +
             "Blocks:\n" +
             "- U1 [Turret|ON|Range:800(0..800)m|Ammo:OK] (Torreta Gatling)\n" +
             "Order: pon las torretas a 3/4 de alcance\n" +
@@ -52,39 +82,38 @@ namespace ClientPlugin
             "[{\"action\":\"SET\",\"blocks\":[\"L1\",\"L2\"],\"prop\":\"Radius\",\"val\":\"80\"}]\n" +
             "\n" +
             "Blocks:\n" +
-            "- L1 [Light|ON|Color:1,1,1|Intensity:5(0.5..10)|Radius:10(0..20)] (Luz 1)\n" +
-            "Order: pon la luz en rojo con intensidad 8\n" +
-            "[{\"action\":\"SET\",\"blocks\":[\"L1\"],\"prop\":\"Color\",\"val\":\"1,0,0\"},{\"action\":\"SET\",\"blocks\":[\"L1\"],\"prop\":\"Intensity\",\"val\":\"8\"}]\n" +
-            "\n" +
-            "Blocks:\n" +
-            "- P1 [Piston|ON|Velocity:2(-5..5)|Pos:5/10(0..10)] (Pistón 1)\n" +
-            "- P2 [Piston|ON|Velocity:2(-5..5)|Pos:5/10(0..10)] (Pistón 2)\n" +
-            "Order: retrae los pistones\n" +
-            "[{\"action\":\"DO\",\"blocks\":[\"P1\",\"P2\"],\"cmd\":\"Retract\"}]\n" +
-            "\n" +
-            "Blocks:\n" +
             "- A1 [Assembler|Idle|Assemble] (Ensamblador)\n" +
             "Order: fabrica 50 placas de acero\n" +
             "[{\"action\":\"PRODUCE\",\"block\":\"A1\",\"item\":\"SteelPlate\",\"count\":50}]\n" +
             "\n" +
-            "Blocks:\n" +
-            "- K1 [Cargo|40%] (Contenedor 1)\n" +
-            "- K2 [Cargo|10%] (Contenedor A)\n" +
-            "Order: mueve 33 placas al Contenedor A\n" +
-            "[{\"action\":\"MOVE_ITEMS\",\"from\":\"K1\",\"to\":\"K2\",\"item\":\"SteelPlate\",\"count\":33}]\n" +
-            "\n" +
             "Order: estado de la nave\n" +
             "[{\"action\":\"REPORT_STATUS\"}]";
 
-        private string PlanActions(string order, string blocksList, long gridId = 0)
+        private string PlanActions(string order, string blocksList, long gridId = 0, string observations = null)
         {
             EnsureChatHistoryValid(gridId);
             string historyBlock = FormatChatHistoryBlock();
 
-            var user = string.IsNullOrWhiteSpace(blocksList)
-                ? $"{historyBlock}Blocks: (none)\nOrder: {order}"
-                : $"{historyBlock}Blocks:\n{blocksList.TrimEnd()}\nOrder: {order}";
-            return GenerateShort(PlannerSystemPrompt, user, maxNewTokens: 900);
+            var sb = new StringBuilder();
+            if (!string.IsNullOrEmpty(historyBlock))
+                sb.Append(historyBlock);
+
+            if (string.IsNullOrWhiteSpace(blocksList))
+                sb.AppendLine("Blocks: (none)");
+            else
+            {
+                sb.AppendLine("Blocks:");
+                sb.AppendLine(blocksList.TrimEnd());
+            }
+
+            if (!string.IsNullOrWhiteSpace(observations))
+            {
+                sb.AppendLine("Observations (from your previous INSPECT step):");
+                sb.AppendLine(observations.TrimEnd());
+            }
+
+            sb.Append($"Order: {order}");
+            return GenerateShort(PlannerSystemPrompt, sb.ToString(), maxNewTokens: 900);
         }
     }
 }

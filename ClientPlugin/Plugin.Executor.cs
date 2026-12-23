@@ -102,14 +102,39 @@ namespace ClientPlugin
 
                 if (invokedGroup) return;
 
-                var block = FindBlockByCodeOrName(grid, target.raw);
-                if (block == null) { localFeedback.Add($"ERR|Bloque o grupo '{target.resolvedName}' no encontrado"); return; }
-                if (!ValidateInvoke(grid, target.raw, method, out var err)) { localFeedback.Add($"ERR|{err}"); return; }
+                var (foundBlock, foundGroup, suggestions) = FindBestTargetCandidates(grid, target.raw, method);
 
-                if (target.entityId.HasValue)
-                    AddUniqueCommand($"INVOKE_ID|{target.entityId.Value}|{method}");
-                else
-                    AddUniqueCommand($"INVOKE|{target.resolvedName}|{method}");
+                if (!string.IsNullOrEmpty(foundGroup))
+                {
+                    AddUniqueCommand($"INVOKE|{foundGroup}|{method}");
+                    return;
+                }
+
+                if (foundBlock == null)
+                {
+                    if (suggestions.Count > 0)
+                    {
+                        var opts = string.Join(", ", suggestions.Select((s, i) => $"{i + 1}) {s.name} [{s.code}]"));
+                        localFeedback.Add($"SAY|No encontré exactamente '{target.resolvedName}', capitán. Los compatibles más parecidos son: {opts}. ¿Cuál desea accionar?");
+                    }
+                    else
+                    {
+                        localFeedback.Add($"ERR|No encontré ningún bloque compatible con '{method}' parecido a '{target.resolvedName}'");
+                    }
+                    return;
+                }
+
+                long finalId = target.entityId ?? foundBlock.EntityId;
+                var tb = foundBlock as IMyTerminalBlock;
+                string finalName = !string.IsNullOrEmpty(tb?.CustomName) ? tb.CustomName : target.resolvedName;
+
+                if (!ValidateInvoke(grid, finalName, method, out var err))
+                {
+                    localFeedback.Add($"ERR|{err}");
+                    return;
+                }
+
+                AddUniqueCommand($"INVOKE_ID|{finalId}|{method}");
             }
 
             foreach (var a in actions)
@@ -203,7 +228,21 @@ namespace ClientPlugin
                         }
                         if (string.IsNullOrEmpty(countStr)) countStr = "1";
 
-                        AddUniqueCommand($"PRODUCE|{blockName}|{ResolveBlueprintSubtype(rawItem)}|{countStr}");
+                        var (exactBp, suggestions) = FindBestBlueprintCandidates(rawItem);
+                        if (!string.IsNullOrEmpty(exactBp))
+                        {
+                            LearnBlueprintMapping(_lastOrderText, exactBp);
+                            AddUniqueCommand($"PRODUCE|{blockName}|{exactBp}|{countStr}");
+                        }
+                        else if (suggestions.Count > 0)
+                        {
+                            var options = string.Join(", ", suggestions.Select((s, idx) => $"{idx + 1}) {s.displayName} [{s.subtypeId}]"));
+                            localFeedback.Add($"SAY|No encontré exactamente '{rawItem}', capitán. Los más parecidos disponibles son: {options}. ¿Cuál desea que fabrique?");
+                        }
+                        else
+                        {
+                            localFeedback.Add($"ERR|No encontré ningún plano de fabricación parecido a '{rawItem}' en la base de datos del juego");
+                        }
                         break;
                     }
 
@@ -825,6 +864,163 @@ namespace ClientPlugin
                     return b;
             }
             return null;
+        }
+
+        private static readonly string LearnedTargetsPath =
+            System.IO.Path.Combine(PluginDir, "learned_targets.json");
+
+        private static Dictionary<string, string> _learnedTargets;
+
+        private static Dictionary<string, string> GetLearnedTargets()
+        {
+            if (_learnedTargets != null) return _learnedTargets;
+            _learnedTargets = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                if (System.IO.File.Exists(LearnedTargetsPath))
+                {
+                    foreach (var line in System.IO.File.ReadAllLines(LearnedTargetsPath))
+                    {
+                        var sep = line.IndexOf('=');
+                        if (sep > 0)
+                        {
+                            var k = line.Substring(0, sep).Trim();
+                            var v = line.Substring(sep + 1).Trim();
+                            if (!string.IsNullOrEmpty(k) && !string.IsNullOrEmpty(v))
+                                _learnedTargets[k] = v;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return _learnedTargets;
+        }
+
+        private static void LearnTargetMapping(string queryName, string resolvedBlockOrGroupName)
+        {
+            if (string.IsNullOrWhiteSpace(queryName) || string.IsNullOrWhiteSpace(resolvedBlockOrGroupName)) return;
+            string key = NormalizeForMatch(queryName);
+            if (key.Length < 3) return;
+
+            var learned = GetLearnedTargets();
+            if (learned.TryGetValue(key, out var existing) &&
+                existing.Equals(resolvedBlockOrGroupName, StringComparison.OrdinalIgnoreCase))
+                return;
+
+            learned[key] = resolvedBlockOrGroupName;
+            try
+            {
+                var lines = learned.Select(kv => $"{kv.Key}={kv.Value}");
+                System.IO.File.WriteAllLines(LearnedTargetsPath, lines);
+                Dbg($"[learn] Aprendido objetivo: '{key}' -> '{resolvedBlockOrGroupName}'");
+            }
+            catch { }
+        }
+
+        private (MyCubeBlock exactBlock, string exactGroup, List<(string name, string code, long entityId)> suggestions)
+            FindBestTargetCandidates(MyCubeGrid grid, string rawQuery, string requiredMethod = null)
+        {
+            var emptySuggestions = new List<(string, string, long)>();
+            if (string.IsNullOrWhiteSpace(rawQuery)) return (null, null, emptySuggestions);
+
+            // 1. Coincidencia directa por código (P1, U2) o nombre exacto/parcial
+            var direct = FindBlockByCodeOrName(grid, rawQuery);
+            if (direct != null) return (direct, null, emptySuggestions);
+
+            // 2. Revisar alias aprendidos previamente
+            string cleanQuery = NormalizeForMatch(rawQuery);
+            if (GetLearnedTargets().TryGetValue(cleanQuery, out var learnedName))
+            {
+                var learnedGrp = GetGridGroups(grid).FirstOrDefault(
+                    g => g != null && g.Name.Equals(learnedName, StringComparison.OrdinalIgnoreCase));
+                if (learnedGrp != null) return (null, learnedGrp.Name, emptySuggestions);
+
+                var learnedBlk = FindBlockInGrid(grid, learnedName);
+                if (learnedBlk != null) return (learnedBlk, null, emptySuggestions);
+            }
+
+            // 3. Búsqueda difusa entre grupos y bloques compatibles con la acción
+            string reqIface = null;
+            if (!string.IsNullOrEmpty(requiredMethod))
+                MethodCatalog.TryGetValue(requiredMethod, out reqIface);
+
+            var tokens = cleanQuery.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries)
+                                   .Where(t => t.Length >= 3)
+                                   .ToList();
+
+            var scored = new List<(int score, string name, string code, long id, MyCubeBlock block, bool isGroup)>();
+
+            // Evaluar grupos
+            foreach (var grp in GetGridGroups(grid))
+            {
+                if (grp == null || string.IsNullOrEmpty(grp.Name)) continue;
+                string gNorm = NormalizeForMatch(grp.Name);
+                int score = 0;
+                if (gNorm.Contains(cleanQuery)) score += 85;
+                foreach (var tok in tokens)
+                    if (gNorm.Contains(tok)) score += 40;
+
+                if (score > 0)
+                    scored.Add((score, grp.Name, "Grupo", 0, null, true));
+            }
+
+            // Evaluar bloques terminales de la nave
+            foreach (var b in GetConstructBlocks(grid))
+            {
+                var tb = b as IMyTerminalBlock;
+                if (tb == null || IsProtectedPb(b)) continue;
+                if (reqIface != null && !BlockImplementsInterface(b, reqIface)) continue;
+
+                string sub = "";
+                try { sub = b.BlockDefinition.Id.SubtypeName ?? ""; } catch { }
+                string name = string.IsNullOrEmpty(tb.CustomName) ? sub : tb.CustomName;
+                string nNorm = NormalizeForMatch($"{name} {sub}");
+
+                int score = 0;
+                if (nNorm.Contains(cleanQuery)) score += 80;
+                foreach (var tok in tokens)
+                {
+                    if (nNorm.Contains(tok)) score += 35;
+                    else if (Levenshtein(tok, NormalizeForMatch(name)) <= 2) score += 25;
+                }
+
+                // Si el usuario pidió algo genérico compatible (ej. "lanzamisiles" -> RocketLauncher)
+                if (score == 0 && reqIface != null && tokens.Any(t =>
+                    (t.Contains("misil") || t.Contains("cohete") || t.Contains("rocket")) && sub.IndexOf("Missile", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    (t.Contains("piston") && b is IMyPistonBase) ||
+                    (t.Contains("rotor") && b is IMyMotorStator)))
+                {
+                    score += 45;
+                }
+
+                if (score > 0)
+                {
+                    string code = _blockCodeToId.FirstOrDefault(kv => kv.Value == b.EntityId).Key ?? b.EntityId.ToString();
+                    scored.Add((score, name, code, b.EntityId, b, false));
+                }
+            }
+
+            scored.Sort((a, b) => b.score.CompareTo(a.score));
+
+            // Si hay un ganador único con ventaja clara, devolverlo y aprenderlo
+            if (scored.Count == 1 && scored[0].score >= 60)
+            {
+                LearnTargetMapping(rawQuery, scored[0].name);
+                return scored[0].isGroup
+                    ? (null, scored[0].name, emptySuggestions)
+                    : (scored[0].block, null, emptySuggestions);
+            }
+
+            if (scored.Count > 1 && scored[0].score >= 75 && scored[0].score - scored[1].score >= 30)
+            {
+                LearnTargetMapping(rawQuery, scored[0].name);
+                return scored[0].isGroup
+                    ? (null, scored[0].name, emptySuggestions)
+                    : (scored[0].block, null, emptySuggestions);
+            }
+
+            var top = scored.Take(4).Select(s => (s.name, s.code, s.id)).ToList();
+            return (null, null, top);
         }
 
         private static bool BlockImplementsInterface(MyCubeBlock block, string interfaceName)

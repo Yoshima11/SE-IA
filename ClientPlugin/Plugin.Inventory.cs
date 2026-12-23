@@ -15,15 +15,64 @@ namespace ClientPlugin
         private static readonly Dictionary<string, string[]> ItemSynonyms = new()
         {
             // ============================================================
+            // HERRAMIENTAS DE MANO (Niveles 1 a 4)
+            // ============================================================
+            ["WelderItem"]  = new[] { "soldador", "soldadores", "welder" },
+            ["Welder2Item"] = new[] { "soldador mejorado", "welder 2", "welder2" },
+            ["Welder3Item"] = new[] { "soldador avanzado", "welder 3", "welder3" },
+            ["Welder4Item"] = new[] { "soldador elite", "soldador élite", "welder 4", "welder4" },
+
+            ["AngleGrinderItem"]  = new[] { "amoladora", "amoladoras", "radial", "esmeril", "grinder" },
+            ["AngleGrinder2Item"] = new[] { "amoladora mejorada", "grinder 2", "grinder2" },
+            ["AngleGrinder3Item"] = new[] { "amoladora avanzada", "grinder 3", "grinder3" },
+            ["AngleGrinder4Item"] = new[] { "amoladora elite", "amoladora élite", "grinder 4", "grinder4" },
+
+            ["HandDrillItem"]  = new[] { "taladro", "taladros", "taladro de mano", "perforadora", "drill" },
+            ["HandDrill2Item"] = new[] { "taladro mejorado", "drill 2", "drill2" },
+            ["HandDrill3Item"] = new[] { "taladro avanzado", "drill 3", "drill3" },
+            ["HandDrill4Item"] = new[] { "taladro elite", "taladro élite", "drill 4", "drill4" },
+
+            // ============================================================
+            // ARMAS PERSONALES (Pistolas, Rifles, Lanzacohetes)
+            // ============================================================
+            ["SemiAutoPistolItem"]  = new[] { "pistola", "pistolas", "pistola semiautomatica", "pistol" },
+            ["FullAutoPistolItem"]  = new[] { "pistola automatica", "pistola automática", "subfusil", "fullautopistol" },
+            ["ElitePistolItem"]     = new[] { "pistola elite", "pistola élite", "elitepistol" },
+
+            ["AutomaticRifleItem"]          = new[] { "rifle", "rifles", "fusil", "rifle automatico", "automaticrifle" },
+            ["PreciseAutomaticRifleItem"]   = new[] { "rifle preciso", "fusil preciso", "preciserifle" },
+            ["RapidFireAutomaticRifleItem"] = new[] { "rifle rapido", "rifle rápido", "fusil rapido", "rapidfire" },
+            ["UltimateAutomaticRifleItem"]  = new[] { "rifle elite", "rifle élite", "francotirador", "sniper", "ultimaterifle" },
+
+            ["BasicHandHeldLauncherItem"]    = new[] { "lanzacohetes", "bazuca", "rocketlauncher", "handheldlauncher" },
+            ["AdvancedHandHeldLauncherItem"] = new[] { "lanzacohetes avanzado", "lanzacohetes elite", "lanzacohetes élite" },
+
+            // ============================================================
+            // CARGADORES DE ARMAS PERSONALES
+            // ============================================================
+            ["SemiAutoPistolMagazine"]        = new[] { "cargador pistola", "municion pistola", "balas pistola" },
+            ["FullAutoPistolMagazine"]        = new[] { "cargador pistola automatica", "municion pistola automatica" },
+            ["ElitePistolMagazine"]           = new[] { "cargador pistola elite", "municion pistola elite" },
+            ["AutomaticRifleGun_Mag_20rd"]    = new[] { "cargador rifle", "municion rifle", "balas rifle" },
+            ["PreciseAutomaticRifleGun_Mag_5rd"]   = new[] { "cargador rifle preciso", "municion rifle preciso" },
+            ["RapidFireAutomaticRifleGun_Mag_50rd"] = new[] { "cargador rifle rapido", "municion rifle rapido" },
+            ["UltimateAutomaticRifleGun_Mag_30rd"]  = new[] { "cargador rifle elite", "municion rifle elite" },
+
+            // ============================================================
+            // BOMBONAS Y CONSUMIBLES
+            // ============================================================
+            ["OxygenBottle"]   = new[] { "bombona de oxigeno", "bombona de oxígeno", "botella de oxigeno", "botella de oxígeno", "oxygenbottle" },
+            ["HydrogenBottle"] = new[] { "bombona de hidrogeno", "bombona de hidrógeno", "botella de hidrogeno", "botella de hidrógeno", "hydrogenbottle" },
+            ["Datapad"]        = new[] { "datapad", "tableta", "libreta" },
+            // ============================================================
             // COMPONENTES
             // ============================================================
             ["SteelPlate"] = new[] { "placa", "placas", "acero", "steelplate", "placa de acero" },
             ["Construction"] = new[] { "componente", "componentes", "construccion", "construcción", "construction" },
             ["InteriorPlate"] = new[] { "placa", "placas", "interior", "placa interior" },
             ["MetalGrid"] = new[] { "rejilla", "rejillas", "metal", "grid", "rejilla metalica", "rejilla metálica" },
-            ["LargeTube"] = new[] { "tubo", "tubos", "grande", "tubo grande" },
-            ["SmallTube"] = new[] { "tubo", "tubos", "pequeño", "tubo pequeño" },
-
+            ["LargeTube"] = new[] { "tubo", "tubos", "grande", "tubo grande", "tubo de acero grande", "tubos de acero grandes", "largetube" },
+            ["SmallTube"] = new[] { "tubo", "tubos", "pequeño", "tubo pequeño", "tubo de acero", "tubo de acero pequeño", "smalltube" },
             ["Motor"] = new[] { "motor", "motores" },
             ["Display"] = new[] { "pantalla", "pantallas", "display", "monitor" },
             ["Computer"] = new[] { "computadora", "computadoras", "ordenador", "computer" },
@@ -422,6 +471,63 @@ namespace ClientPlugin
 
         private static readonly Dictionary<string, string> BlueprintAliases = new(StringComparer.OrdinalIgnoreCase)
         {
+
+            // Herramientas de mano
+            ["Welder"]          = "Position0090_Welder",
+            ["WelderItem"]      = "Position0090_Welder",
+            ["Welder2Item"]     = "Position0100_Welder2",
+            ["Welder3Item"]     = "Position0110_Welder3",
+            ["Welder4Item"]     = "Position0120_Welder4",
+
+            ["AngleGrinder"]      = "Position0050_AngleGrinder",
+            ["AngleGrinderItem"]  = "Position0050_AngleGrinder",
+            ["AngleGrinder2Item"] = "Position0060_AngleGrinder2",
+            ["AngleGrinder3Item"] = "Position0070_AngleGrinder3",
+            ["AngleGrinder4Item"] = "Position0080_AngleGrinder4",
+
+            ["HandDrill"]      = "Position0010_HandDrill",
+            ["HandDrillItem"]  = "Position0010_HandDrill",
+            ["HandDrill2Item"] = "Position0020_HandDrill2",
+            ["HandDrill3Item"] = "Position0030_HandDrill3",
+            ["HandDrill4Item"] = "Position0040_HandDrill4",
+
+            // Armas personales
+            ["Pistol"]             = "Position0010_SemiAutoPistol",
+            ["SemiAutoPistol"]     = "Position0010_SemiAutoPistol",
+            ["SemiAutoPistolItem"] = "Position0010_SemiAutoPistol",
+            ["FullAutoPistol"]     = "Position0020_FullAutoPistol",
+            ["FullAutoPistolItem"] = "Position0020_FullAutoPistol",
+            ["ElitePistol"]        = "Position0030_ElitePistol",
+            ["ElitePistolItem"]    = "Position0030_ElitePistol",
+
+            ["Rifle"]                        = "Position0040_AutomaticRifle",
+            ["AutomaticRifle"]               = "Position0040_AutomaticRifle",
+            ["AutomaticRifleItem"]           = "Position0040_AutomaticRifle",
+            ["PreciseAutomaticRifle"]        = "Position0050_PreciseAutomaticRifle",
+            ["PreciseAutomaticRifleItem"]    = "Position0050_PreciseAutomaticRifle",
+            ["RapidFireAutomaticRifle"]      = "Position0060_RapidFireAutomaticRifle",
+            ["RapidFireAutomaticRifleItem"]  = "Position0060_RapidFireAutomaticRifle",
+            ["UltimateAutomaticRifle"]       = "Position0070_UltimateAutomaticRifle",
+            ["UltimateAutomaticRifleItem"]   = "Position0070_UltimateAutomaticRifle",
+
+            ["RocketLauncher"]               = "Position0080_RocketLauncher",
+            ["BasicHandHeldLauncherItem"]    = "Position0080_RocketLauncher",
+            ["AdvancedHandHeldLauncherItem"] = "Position0090_AdvancedHandHeldLauncher",
+
+            // Cargadores de armas personales
+            ["SemiAutoPistolMagazine"]              = "Position0010_SemiAutoPistolMagazine",
+            ["FullAutoPistolMagazine"]              = "Position0020_FullAutoPistolMagazine",
+            ["ElitePistolMagazine"]                 = "Position0030_ElitePistolMagazine",
+            ["AutomaticRifleGun_Mag_20rd"]          = "Position0040_AutomaticRifleGun_Mag_20rd",
+            ["PreciseAutomaticRifleGun_Mag_5rd"]    = "Position0050_PreciseAutomaticRifleGun_Mag_5rd",
+            ["RapidFireAutomaticRifleGun_Mag_50rd"] = "Position0060_RapidFireAutomaticRifleGun_Mag_50rd",
+            ["UltimateAutomaticRifleGun_Mag_30rd"]  = "Position0070_UltimateAutomaticRifleGun_Mag_30rd",
+
+            // Bombonas y consumibles
+            ["OxygenBottle"]   = "Position0010_OxygenBottle",
+            ["HydrogenBottle"] = "Position0020_HydrogenBottle",
+            ["Datapad"]        = "Position0040_Datapad",
+            // Componentes
             ["SteelPlate"] = "SteelPlate",
             ["Construction"] = "ConstructionComponent",
             ["ConstructionComponent"] = "ConstructionComponent",
@@ -453,13 +559,49 @@ namespace ClientPlugin
             ["ThrustComponent"] = "ThrustComponent",
             ["GravityGeneratorComponent"] = "GravityGenerator",
             ["GravityGenerator"] = "GravityGenerator",
+
+            // Munición
             ["GatlingAmmo"] = "NATO_25x184mmMagazine",
             ["Missile200mm"] = "Missile200mm",
             ["AutocannonAmmo"] = "AutocannonClip",
             ["ArtilleryAmmo"] = "LargeCalibreAmmo",
             ["RailgunAmmo"] = "LargeRailgunAmmo",
-            ["HydrogenBottle"] = "HydrogenBottle",
-            ["OxygenBottle"] = "OxygenBottle",
+
+            // Bombonas (Blueprints oficiales con prefijo Position)
+            ["OxygenBottle"] = "Position0010_OxygenBottle",
+            ["HydrogenBottle"] = "Position0020_HydrogenBottle",
+
+            // Armas personales
+            ["Pistol"] = "Position0010_SemiAutoPistol",
+            ["SemiAutoPistol"] = "Position0010_SemiAutoPistol",
+            ["FullAutoPistol"] = "Position0020_FullAutoPistol",
+            ["ElitePistol"] = "Position0030_ElitePistol",
+            ["AutomaticRifle"] = "Position0040_AutomaticRifle",
+            ["AutomaticRifleItem"] = "Position0040_AutomaticRifle",
+            ["PreciseAutomaticRifle"] = "Position0050_PreciseAutomaticRifle",
+            ["PreciseAutomaticRifleItem"] = "Position0050_PreciseAutomaticRifle",
+            ["RapidFireAutomaticRifle"] = "Position0060_RapidFireAutomaticRifle",
+            ["UltimateAutomaticRifle"] = "Position0070_UltimateAutomaticRifle",
+            ["UltimateAutomaticRifleItem"] = "Position0070_UltimateAutomaticRifle",
+            ["RocketLauncher"] = "Position0080_RocketLauncher",
+            ["RocketLauncherItem"] = "Position0080_RocketLauncher",
+
+            // Herramientas de mano
+            ["Welder"] = "Position0090_Welder",
+            ["WelderItem"] = "Position0090_Welder",
+            ["Welder2Item"] = "Position0100_Welder2",
+            ["Welder3Item"] = "Position0110_Welder3",
+            ["Welder4Item"] = "Position0120_Welder4",
+            ["AngleGrinder"] = "Position0050_AngleGrinder",
+            ["AngleGrinderItem"] = "Position0050_AngleGrinder",
+            ["AngleGrinder2Item"] = "Position0060_AngleGrinder2",
+            ["AngleGrinder3Item"] = "Position0070_AngleGrinder3",
+            ["AngleGrinder4Item"] = "Position0080_AngleGrinder4",
+            ["HandDrill"] = "Position0010_HandDrill",
+            ["HandDrillItem"] = "Position0010_HandDrill",
+            ["HandDrill2Item"] = "Position0020_HandDrill2",
+            ["HandDrill3Item"] = "Position0030_HandDrill3",
+            ["HandDrill4Item"] = "Position0040_HandDrill4",
         };
 
         private static string ResolveItemSubtype(string rawItem)
@@ -485,6 +627,140 @@ namespace ClientPlugin
         {
             string sub = ResolveItemSubtype(rawItem);
             return BlueprintAliases.TryGetValue(sub, out var bp) ? bp : sub;
+        }
+
+        private static readonly string LearnedBlueprintsPath =
+            System.IO.Path.Combine(PluginDir, "learned_blueprints.json");
+
+        private static Dictionary<string, string> _learnedBlueprints;
+        private static List<(string subtypeId, string displayName, string searchText)> _allGameBlueprints;
+
+        private static Dictionary<string, string> GetLearnedBlueprints()
+        {
+            if (_learnedBlueprints != null) return _learnedBlueprints;
+            _learnedBlueprints = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                if (System.IO.File.Exists(LearnedBlueprintsPath))
+                {
+                    foreach (var line in System.IO.File.ReadAllLines(LearnedBlueprintsPath))
+                    {
+                        var sep = line.IndexOf('=');
+                        if (sep > 0)
+                        {
+                            var k = line.Substring(0, sep).Trim();
+                            var v = line.Substring(sep + 1).Trim();
+                            if (!string.IsNullOrEmpty(k) && !string.IsNullOrEmpty(v))
+                                _learnedBlueprints[k] = v;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return _learnedBlueprints;
+        }
+
+        private static void LearnBlueprintMapping(string userPhrase, string blueprintSubtype)
+        {
+            if (string.IsNullOrWhiteSpace(userPhrase) || string.IsNullOrWhiteSpace(blueprintSubtype)) return;
+            string key = NormalizeForMatch(userPhrase);
+            if (key.Length < 3) return;
+
+            var learned = GetLearnedBlueprints();
+            if (learned.TryGetValue(key, out var existing) && existing == blueprintSubtype) return;
+
+            learned[key] = blueprintSubtype;
+            try
+            {
+                var lines = learned.Select(kv => $"{kv.Key}={kv.Value}");
+                System.IO.File.WriteAllLines(LearnedBlueprintsPath, lines);
+                Dbg($"[learn] Aprendido blueprint: '{key}' -> '{blueprintSubtype}'");
+            }
+            catch { }
+        }
+
+        private static List<(string subtypeId, string displayName, string searchText)> GetAllAssemblerBlueprints()
+        {
+            if (_allGameBlueprints != null && _allGameBlueprints.Count > 0)
+                return _allGameBlueprints;
+
+            _allGameBlueprints = new List<(string, string, string)>();
+            try
+            {
+                var defs = Sandbox.Definitions.MyDefinitionManager.Static?.GetBlueprintDefinitions();
+                if (defs != null)
+                {
+                    foreach (var bp in defs)
+                    {
+                        if (bp == null || !bp.Public) continue;
+                        string sub = bp.Id.SubtypeName ?? "";
+                        if (string.IsNullOrEmpty(sub)) continue;
+                        // Filtrar solo blueprints fabricables por ensambladores (componentes, herramientas, armas, munición, botellas)
+                        if (bp.Results == null || bp.Results.Length == 0) continue;
+                        string resType = bp.Results[0].Id.TypeId.ToString();
+                        if (resType.Contains("Ingot") || resType.Contains("Ore")) continue;
+
+                        string disp = bp.DisplayNameText ?? sub;
+                        string search = NormalizeForMatch($"{sub} {disp}");
+                        _allGameBlueprints.Add((sub, disp, search));
+                    }
+                }
+            }
+            catch (Exception ex) { Dbg("ERROR GetAllAssemblerBlueprints: " + ex.Message); }
+            return _allGameBlueprints;
+        }
+
+        private static (string exactBlueprint, List<(string subtypeId, string displayName)> suggestions) FindBestBlueprintCandidates(string rawQuery)
+        {
+            string cleanQuery = NormalizeForMatch(rawQuery);
+            if (string.IsNullOrWhiteSpace(cleanQuery))
+                return (null, new List<(string, string)>());
+
+            // 1. Revisar memoria aprendida primero
+            var learned = GetLearnedBlueprints();
+            if (learned.TryGetValue(cleanQuery, out var learnedBp))
+                return (learnedBp, new List<(string, string)>());
+
+            // 2. Revisar alias conocidos
+            string sub = ResolveItemSubtype(rawQuery);
+            if (BlueprintAliases.TryGetValue(sub, out var knownBp))
+                return (knownBp, new List<(string, string)>());
+
+            // 3. Buscar dinámicamente entre todos los blueprints cargados en Space Engineers (vanilla + mods)
+            var allBps = GetAllAssemblerBlueprints();
+            var tokens = cleanQuery.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries)
+                                   .Where(t => t.Length >= 3)
+                                   .ToList();
+
+            var scored = new List<(int score, string subtypeId, string displayName)>();
+            foreach (var (subtypeId, displayName, searchText) in allBps)
+            {
+                if (subtypeId.Equals(rawQuery.Trim(), StringComparison.OrdinalIgnoreCase))
+                    return (subtypeId, new List<(string, string)>());
+
+                int score = 0;
+                if (searchText.Contains(cleanQuery)) score += 80;
+                foreach (var tok in tokens)
+                {
+                    if (searchText.Contains(tok)) score += 35;
+                    else if (Levenshtein(tok, NormalizeForMatch(displayName)) <= 2) score += 25;
+                }
+                if (score > 0)
+                    scored.Add((score, subtypeId, displayName));
+            }
+
+            scored.Sort((a, b) => b.score.CompareTo(a.score));
+
+            // Si el mejor candidato tiene ventaja clara, usarlo y aprenderlo
+            if (scored.Count == 1 && scored[0].score >= 70)
+                return (scored[0].subtypeId, new List<(string, string)>());
+
+            if (scored.Count > 1 && scored[0].score >= 80 && scored[0].score - scored[1].score >= 35)
+                return (scored[0].subtypeId, new List<(string, string)>());
+
+            // Si hay varios candidatos parecidos, devolver el top 4 para ofrecerlos al capitán
+            var topSuggestions = scored.Take(4).Select(s => (s.subtypeId, s.displayName)).ToList();
+            return (null, topSuggestions);
         }
     }
 }
