@@ -61,7 +61,7 @@ namespace ClientPlugin
             "pon", "poner", "quita", "quitar", "abre", "abrir", "cierra",
             "cerrar", "inicia", "iniciar", "lanza", "lanzar", "haz", "hacer",
             "encendidos", "encendidas", "apagados", "apagadas", "estan", "están",
-            "muestra", "mostrar", "oculta", "ocultar", "grupo", "grupos",
+            "muestra", "mostrar", "oculta", "ocultar",
         };
 
         private static readonly Dictionary<string, string> ColorMap = new()

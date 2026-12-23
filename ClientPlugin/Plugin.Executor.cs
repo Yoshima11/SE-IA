@@ -19,6 +19,7 @@ namespace ClientPlugin
 
         private (string token, string resolvedName, long? entityId) ResolveTarget(string raw)
         {
+            if (long.TryParse(raw, out long directId)) return (raw, raw, directId);
             if (string.IsNullOrWhiteSpace(raw))
                 return (raw, raw, null);
 
@@ -41,6 +42,78 @@ namespace ClientPlugin
         }
 
         private List<string> ExecutePlan(string json, MyCubeGrid grid, out bool sentToPb)
+        {
+            sentToPb = false;
+            var actions = ParseMultipleJsons(json);
+            if (actions.Count == 0)
+            {
+                _ordersWithNoAction++;
+                return new List<string> { "ERR|No pude interpretar esa orden" };
+            }
+
+            // Si contiene SAVE_SEQUENCE, guardar en disco y confirmar
+            foreach (var a in actions)
+            {
+                if (GetAction(a) == "SAVE_SEQUENCE")
+                {
+                    string seqName = Extract(a, "name");
+                    int stepsIdx = a.IndexOf("\"steps\"", StringComparison.Ordinal);
+                    string stepsArr = "[]";
+                    if (stepsIdx >= 0)
+                    {
+                        int openBr = a.IndexOf('[', stepsIdx);
+                        int closeBr = a.LastIndexOf(']');
+                        if (openBr >= 0 && closeBr > openBr)
+                            stepsArr = a.Substring(openBr, closeBr - openBr + 1);
+                    }
+                    if (!string.IsNullOrEmpty(seqName) && seqName != "0" && stepsArr != "[]")
+                    {
+                        SaveLearnedSequence(seqName, stepsArr);
+                        return new List<string> { $"OK|Secuencia '{seqName}' guardada en memoria permanente" };
+                    }
+                }
+            }
+
+            // Detectar si es una secuencia multi-paso con WAIT o repeat
+            bool hasWait = actions.Any(a => GetAction(a) == "WAIT");
+            int repeatCount = 1;
+            float intervalSec = 0f;
+            foreach (var a in actions)
+            {
+                if (int.TryParse(Extract(a, "repeat"), out int r) && r > repeatCount)
+                    repeatCount = Math.Min(r, 20);
+                if (float.TryParse(Extract(a, "interval"), System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out float iv) && iv > intervalSec)
+                    intervalSec = iv;
+            }
+
+            if (hasWait || repeatCount > 1)
+            {
+                var cleanSteps = actions
+                    .Select(a => System.Text.RegularExpressions.Regex.Replace(a, ",?\\s*\"(repeat|interval)\"\\s*:\\s*[0-9.]+", ""))
+                    .ToList();
+
+                _activeSequences.Add(new DynamicSequence
+                {
+                    Name = _lastOrderText,
+                    TargetGrid = grid.DisplayName,
+                    StepJsons = cleanSteps,
+                    CurrentIndex = 0,
+                    NextStepReadyUtc = DateTime.UtcNow,
+                    RemainingRepeats = repeatCount,
+                    RepeatIntervalSeconds = intervalSec
+                });
+
+                // Disparar el primer paso inmediatamente en este frame
+                ProcessActiveSequences();
+                string repNote = repeatCount > 1 ? $" ({repeatCount} ciclos)" : "";
+                return new List<string> { $"OK|Secuencia dinámica iniciada ({cleanSteps.Count} pasos{repNote})" };
+            }
+
+            return ExecuteSinglePlanStep(json, grid, out sentToPb);
+        }
+
+        private List<string> ExecuteSinglePlanStep(string json, MyCubeGrid grid, out bool sentToPb)
         {
             sentToPb = false;
             var localFeedback = new List<string>();
@@ -142,6 +215,26 @@ namespace ClientPlugin
                 var act = GetAction(a);
                 if (act == null) continue;
 
+                // Soporte universal para pasos diferidos simples: {"action":"DO", ..., "delay":4}
+                var delayStr = Extract(a, "delay");
+                if (float.TryParse(delayStr, System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out float delaySec) && delaySec > 0.05f)
+                {
+                    if (delaySec > 60f) delaySec = 60f;
+                    string strippedJson = System.Text.RegularExpressions.Regex.Replace(
+                        a, ",?\\s*\"delay\"\\s*:\\s*[0-9.]+", "");
+
+                    _scheduledActions.Add(new ScheduledAction
+                    {
+                        ExecuteAtUtc = DateTime.UtcNow.AddSeconds(delaySec),
+                        ActionJson = strippedJson,
+                        TargetGrid = grid.DisplayName,
+                        Description = act
+                    });
+                    Dbg($"[schedule] Programado '{act}' en +{delaySec:0.#}s");
+                    continue;
+                }
+
                 switch (act)
                 {
                     case "NONE":
@@ -151,12 +244,19 @@ namespace ClientPlugin
                     case "CHAT":
                     {
                         string orderSnapshot = _lastOrderText;
-                        string shipSnapshot = _lastShipSummary;
+                        string shipSnapshot = BuildTacticalTelemetry(grid);
                         Task.Run(() =>
                         {
                             string reply = ChatWithAi(orderSnapshot, shipSnapshot);
                             _outputQueue.Enqueue((reply, null));
                         });
+                        break;
+                    }
+
+                    case "SEQUENCE":
+                    {
+                        var seq = RemoveAccents((Extract(a, "name") ?? "").ToLowerInvariant());
+                        ScheduleNamedSequence(grid, seq, commands, localFeedback);
                         break;
                     }
 
@@ -357,6 +457,7 @@ namespace ClientPlugin
 
                     case "STOP":
                         AddUniqueCommand("STOP");
+                        _activeSequences.Clear();
                         break;
 
                     case "LIGHTS":
@@ -438,6 +539,247 @@ namespace ClientPlugin
             return localFeedback;
         }
 
+        private void ScheduleNamedSequence(MyCubeGrid grid, string seqName, List<string> immediateCmds, List<string> localFeedback)
+        {
+            var blocks = GetConstructBlocks(grid).ToList();
+
+            void DeferCommand(float seconds, string jsonCmd)
+            {
+                _scheduledActions.Add(new ScheduledAction
+                {
+                    ExecuteAtUtc = DateTime.UtcNow.AddSeconds(seconds),
+                    ActionJson = jsonCmd,
+                    TargetGrid = grid.DisplayName,
+                    Description = seqName
+                });
+            }
+
+            if (seqName.Contains("despeg") || seqName.Contains("takeoff") || seqName.Contains("launch"))
+            {
+                // Paso 0s: Quitar reserva de tanques H2, encender propulsores y reactores
+                foreach (var b in blocks)
+                {
+                    var tb = b as IMyTerminalBlock;
+                    if (tb == null || IsProtectedPb(b)) continue;
+                    if (b is IMyGasTank)
+                        immediateCmds.Add($"SET_PROP_ID|{b.EntityId}|Stockpile|bool|false");
+                    else if (b is IMyThrust || b is IMyReactor || b is IMyGyro)
+                        immediateCmds.Add($"INVOKE_ID|{b.EntityId}|TurnOn");
+                }
+                // Paso +1.5s: Desconectar conectores y desbloquear trenes de aterrizaje
+                foreach (var b in blocks)
+                {
+                    if (b is IMyShipConnector)
+                        DeferCommand(1.5f, $"{{\"action\":\"DO\",\"blocks\":[\"{b.EntityId}\"],\"cmd\":\"Disconnect\"}}");
+                    else if (b is IMyLandingGear)
+                        DeferCommand(1.5f, $"{{\"action\":\"DO\",\"blocks\":[\"{b.EntityId}\"],\"cmd\":\"Unlock\"}}");
+                }
+                // Paso +2.5s: Impulso suave hacia arriba durante 2s y luego STOP (estabilizar)
+                DeferCommand(2.5f, "{\"action\":\"THRUST\",\"axis\":\"up\",\"value\":0.4}");
+                DeferCommand(4.5f, "{\"action\":\"STOP\"}");
+                localFeedback.Add("OK|Secuencia de despegue iniciada (combustible -> desacoplar -> elevación)");
+            }
+            else if (seqName.Contains("aterriz") || seqName.Contains("land") || seqName.Contains("dock"))
+            {
+                // Paso 0s: Activar AutoLock en trenes de aterrizaje y encender conectores
+                foreach (var b in blocks)
+                {
+                    if (b is IMyLandingGear)
+                        immediateCmds.Add($"SET_PROP_ID|{b.EntityId}|AutoLock|bool|true");
+                    else if (b is IMyShipConnector)
+                        immediateCmds.Add($"INVOKE_ID|{b.EntityId}|TurnOn");
+                }
+                // Paso +1.5s: Intentar bloquear trenes y conectar conectores
+                foreach (var b in blocks)
+                {
+                    if (b is IMyLandingGear)
+                        DeferCommand(1.5f, $"{{\"action\":\"DO\",\"blocks\":[\"{b.EntityId}\"],\"cmd\":\"Lock\"}}");
+                    else if (b is IMyShipConnector)
+                        DeferCommand(1.5f, $"{{\"action\":\"DO\",\"blocks\":[\"{b.EntityId}\"],\"cmd\":\"Connect\"}}");
+                }
+                // Paso +3.0s: Poner tanques H2 en reserva (Stockpile) y detener empuje
+                foreach (var b in blocks)
+                {
+                    if (b is IMyGasTank)
+                        DeferCommand(3.0f, $"{{\"action\":\"SET\",\"blocks\":[\"{b.EntityId}\"],\"prop\":\"Stockpile\",\"val\":\"true\"}}");
+                }
+                DeferCommand(3.0f, "{\"action\":\"STOP\"}");
+                localFeedback.Add("OK|Secuencia de aterrizaje/acoplamiento ejecutada");
+            }
+            else if (seqName.Contains("abrir") && seqName.Contains("hangar"))
+            {
+                // Paso 0s: Despresurizar ventiladores y luces en naranja
+                foreach (var b in blocks)
+                {
+                    if (b is IMyAirVent)
+                        immediateCmds.Add($"SET_PROP_ID|{b.EntityId}|Depressurize|bool|true");
+                    else if (b is IMyLightingBlock)
+                        immediateCmds.Add($"SET_PROP_ID|{b.EntityId}|Color|color|1,0.5,0");
+                }
+                // Paso +4.0s: Abrir compuertas de hangar tras despresurizar
+                foreach (var b in blocks)
+                {
+                    if (b is IMyDoor)
+                        DeferCommand(4.0f, $"{{\"action\":\"DO\",\"blocks\":[\"{b.EntityId}\"],\"cmd\":\"OpenDoor\"}}");
+                }
+                localFeedback.Add("OK|Despresurizando hangar; las compuertas se abrirán en 4 segundos");
+            }
+            else if (seqName.Contains("cerrar") && seqName.Contains("hangar"))
+            {
+                // Paso 0s: Cerrar compuertas
+                foreach (var b in blocks)
+                {
+                    if (b is IMyDoor)
+                        immediateCmds.Add($"INVOKE_ID|{b.EntityId}|CloseDoor");
+                }
+                // Paso +5.0s: Presurizar ventiladores y volver luces a blanco
+                foreach (var b in blocks)
+                {
+                    if (b is IMyAirVent)
+                        DeferCommand(5.0f, $"{{\"action\":\"SET\",\"blocks\":[\"{b.EntityId}\"],\"prop\":\"Depressurize\",\"val\":\"false\"}}");
+                    else if (b is IMyLightingBlock)
+                        DeferCommand(5.0f, $"{{\"action\":\"SET\",\"blocks\":[\"{b.EntityId}\"],\"prop\":\"Color\",\"val\":\"1,1,1\"}}");
+                }
+                localFeedback.Add("OK|Cerrando compuertas; el hangar se presurizará en 5 segundos");
+            }
+            else
+            {
+                localFeedback.Add($"ERR|Secuencia '{seqName}' desconocida (disponibles: despegue, aterrizaje, abrir_hangar, cerrar_hangar)");
+            }
+        }
+
+        private sealed class DynamicSequence
+        {
+            public string Name;
+            public string TargetGrid;
+            public List<string> StepJsons = new();
+            public int CurrentIndex = 0;
+            public DateTime NextStepReadyUtc = DateTime.MinValue;
+            public int RemainingRepeats = 1;
+            public float RepeatIntervalSeconds = 0f;
+        }
+
+        private readonly List<DynamicSequence> _activeSequences = new();
+        private static readonly string LearnedSequencesPath =
+            System.IO.Path.Combine(PluginDir, "learned_sequences.json");
+
+        private static Dictionary<string, string> _learnedSequences;
+
+        private static Dictionary<string, string> GetLearnedSequences()
+        {
+            if (_learnedSequences != null) return _learnedSequences;
+            _learnedSequences = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                if (System.IO.File.Exists(LearnedSequencesPath))
+                {
+                    foreach (var line in System.IO.File.ReadAllLines(LearnedSequencesPath))
+                    {
+                        var sep = line.IndexOf('=');
+                        if (sep > 0)
+                            _learnedSequences[line.Substring(0, sep).Trim()] = line.Substring(sep + 1).Trim();
+                    }
+                }
+            }
+            catch { }
+            return _learnedSequences;
+        }
+
+        private static void SaveLearnedSequence(string triggerPhrase, string stepsArrayJson)
+        {
+            string key = NormalizeForMatch(triggerPhrase);
+            if (key.Length < 3 || string.IsNullOrWhiteSpace(stepsArrayJson)) return;
+
+            var seqs = GetLearnedSequences();
+            seqs[key] = stepsArrayJson.Trim();
+            try
+            {
+                System.IO.File.WriteAllLines(LearnedSequencesPath, seqs.Select(kv => $"{kv.Key}={kv.Value}"));
+                Dbg($"[learn] Secuencia guardada: '{key}' -> {stepsArrayJson.Trim()}");
+            }
+            catch { }
+        }
+
+        private bool TryStartLearnedSequence(string order, MyCubeGrid grid, out string feedbackMsg)
+        {
+            feedbackMsg = null;
+            string q = NormalizeForMatch(order);
+            if (q.Contains("guarda") || q.Contains("recuerda") || q.Contains("borra") || q.Contains("elimina"))
+                return false;
+
+            var seqs = GetLearnedSequences();
+            foreach (var kv in seqs)
+            {
+                if (q == kv.Key || q.Contains(kv.Key))
+                {
+                    var steps = ParseMultipleJsons(kv.Value);
+                    if (steps.Count == 0) continue;
+
+                    _activeSequences.Add(new DynamicSequence
+                    {
+                        Name = kv.Key,
+                        TargetGrid = grid.DisplayName,
+                        StepJsons = steps,
+                        CurrentIndex = 0,
+                        NextStepReadyUtc = DateTime.UtcNow
+                    });
+                    feedbackMsg = $"Ejecutando secuencia '{kv.Key}' ({steps.Count} pasos).";
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private void ProcessActiveSequences()
+        {
+            if (_activeSequences.Count == 0) return;
+
+            var now = DateTime.UtcNow;
+            for (int i = _activeSequences.Count - 1; i >= 0; i--)
+            {
+                var seq = _activeSequences[i];
+                if (now < seq.NextStepReadyUtc) continue;
+
+                var (_, grid) = FindTarget(seq.TargetGrid, silent: true);
+                if (grid == null)
+                {
+                    _activeSequences.RemoveAt(i);
+                    continue;
+                }
+
+                if (seq.CurrentIndex >= seq.StepJsons.Count)
+                {
+                    seq.RemainingRepeats--;
+                    if (seq.RemainingRepeats > 0)
+                    {
+                        seq.CurrentIndex = 0;
+                        seq.NextStepReadyUtc = now.AddSeconds(Math.Max(seq.RepeatIntervalSeconds, 0.5f));
+                        continue;
+                    }
+                    Dbg($"[sequence] Secuencia '{seq.Name}' completada");
+                    _activeSequences.RemoveAt(i);
+                    continue;
+                }
+
+                string stepJson = seq.StepJsons[seq.CurrentIndex];
+                seq.CurrentIndex++;
+
+                if (GetAction(stepJson) == "WAIT")
+                {
+                    float.TryParse(Extract(stepJson, "seconds"), System.Globalization.NumberStyles.Float,
+                        System.Globalization.CultureInfo.InvariantCulture, out float sec);
+                    seq.NextStepReadyUtc = now.AddSeconds(Math.Min(Math.Max(sec, 0.2f), 60f));
+                    continue;
+                }
+
+                var res = ExecuteSinglePlanStep(stepJson, grid, out bool sentToPb);
+                if (!sentToPb && res.Count > 0)
+                    FormatAndShowResponse(res);
+
+                seq.NextStepReadyUtc = now.AddSeconds(0.15f);
+            }
+        }
+
         private string DepositAllPlayerItems(MyCubeGrid grid, string dstBlockName)
         {
             try
@@ -449,39 +791,52 @@ namespace ClientPlugin
                 if (playerInv == null || playerInv.ItemCount == 0)
                     return "OK|Tu inventario ya estaba vacío";
 
-                var targets = new List<IMyInventory>();
+                var targets = new List<(IMyInventory inv, MyCubeBlock block)>();
                 if (!dstBlockName.Equals("auto", StringComparison.OrdinalIgnoreCase))
                 {
                     var specific = FindBlockByCodeOrName(grid, dstBlockName);
                     if (specific != null && specific.HasInventory)
                     {
                         var inv = specific.GetInventory(0) as IMyInventory;
-                        if (inv != null) targets.Add(inv);
+                        if (inv != null) targets.Add((inv, specific));
                     }
                 }
 
-                foreach (var b in GetConstructBlocks(grid))
+                // Ordenar contenedores por cercanía al jugador para maximizar la probabilidad de estar en rango de puerto
+                var playerPos = character.WorldMatrix.Translation;
+                var nearbyCargos = GetConstructBlocks(grid)
+                    .Where(b => b is IMyCargoContainer && b.HasInventory)
+                    .OrderBy(b => VRageMath.Vector3D.DistanceSquared(playerPos, b.WorldMatrix.Translation));
+
+                foreach (var b in nearbyCargos)
                 {
-                    if (b is IMyCargoContainer && b.HasInventory)
-                    {
-                        var inv = b.GetInventory(0) as IMyInventory;
-                        if (inv != null && !targets.Contains(inv)) targets.Add(inv);
-                    }
+                    var inv = b.GetInventory(0) as IMyInventory;
+                    if (inv != null && !targets.Any(t => t.inv == inv))
+                        targets.Add((inv, b));
                 }
 
                 if (targets.Count == 0)
                     return "ERR|No hay contenedores de carga disponibles en la nave";
 
+                int eligibleStacks = 0;
                 int movedStacks = 0;
+                bool anySpaceAvailable = targets.Any(t => !t.inv.IsFull);
+
                 for (int i = playerInv.ItemCount - 1; i >= 0; i--)
                 {
                     var item = playerInv.GetItemAt(i);
                     if (item == null) continue;
+                    string typeId = item.Value.Type.TypeId.ToString();
                     string sub = item.Value.Type.SubtypeId.ToString();
-                    if (sub.Contains("Item") || sub.Contains("Bottle")) continue;
 
-                    foreach (var dstInv in targets)
+                    // Conservar herramientas equipables, armas personales, bombonas y datapads
+                    if (typeId.Contains("PhysicalGunObject") || sub.Contains("Bottle") || sub.Contains("Datapad"))
+                        continue;
+
+                    eligibleStacks++;
+                    foreach (var (dstInv, _) in targets)
                     {
+                        if (dstInv.IsFull) continue;
                         if (playerInv.TransferItemTo(dstInv, i, null, true, item.Value.Amount))
                         {
                             movedStacks++;
@@ -490,9 +845,17 @@ namespace ClientPlugin
                     }
                 }
 
-                return movedStacks > 0
-                    ? $"OK|Guardados {movedStacks} lotes de materiales en los contenedores de la nave"
-                    : "OK|No tenías materiales sueltos para guardar (herramientas y botellas conservadas)";
+                if (eligibleStacks == 0)
+                    return "OK|No tenías materiales sueltos para guardar (herramientas, armas y botellas conservadas)";
+
+                if (movedStacks > 0)
+                    return $"OK|Guardados {movedStacks}/{eligibleStacks} lotes de materiales en los contenedores de la nave";
+
+                if (!anySpaceAvailable)
+                    return "ERR|Todos los contenedores de la nave están llenos";
+
+                double minDist = targets.Min(t => VRageMath.Vector3D.Distance(playerPos, t.block.WorldMatrix.Translation));
+                return $"ERR|No se pudo transferir desde el traje (distancia al contenedor más cercano: {minDist:0} m; acércate a <10 m de un puerto/terminal o siéntate en una cabina)";
             }
             catch (Exception ex) { return $"ERR|Error al depositar: {ex.Message}"; }
         }

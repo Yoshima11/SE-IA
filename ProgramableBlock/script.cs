@@ -195,6 +195,23 @@ private void HandleLights(string[] p)
     Reply("OK", $"{count} luces {(on ? "encendidas" : "apagadas")}");
 }
 
+private MatrixD GetReferenceOrientation()
+{
+    var controllers = new List<IMyShipController>();
+    GridTerminalSystem.GetBlocksOfType<IMyShipController>(controllers, b => Me.IsSameConstructAs(b) && b.CanControlShip);
+
+    IMyShipController best = null;
+    foreach (var c in controllers)
+    {
+        if (c.IsUnderControl) { best = c; break; }
+        if (c.IsMainCockpit && best == null) best = c;
+    }
+    if (best == null && controllers.Count > 0)
+        best = controllers[0];
+
+    return best != null ? best.WorldMatrix : Me.WorldMatrix;
+}
+
 private void HandleThrust(string[] p)
 {
     if (p.Length < 3) { Reply("ERR", "THRUST incompleto"); return; }
@@ -202,16 +219,17 @@ private void HandleThrust(string[] p)
     float value = Math.Abs(ParseF(p[2]));
     if (value > 1f) value = 1f;
 
-    var grid = Me.CubeGrid.WorldMatrix;
+    var refMatrix = GetReferenceOrientation();
     Vector3D target;
     switch (axis)
     {
-        case "forward":  target = -grid.Forward; break;
-        case "backward": target =  grid.Forward; break;
-        case "left":     target = -grid.Right;   break;
-        case "right":    target =  grid.Right;   break;
-        case "up":       target = -grid.Up;      break;
-        case "down":     target =  grid.Up;      break;
+        // En SE, los propulsores apuntan su escape (Forward) en dirección opuesta al movimiento deseado
+        case "forward":  target = -refMatrix.Forward; break;
+        case "backward": target =  refMatrix.Forward; break;
+        case "left":     target = -refMatrix.Right;   break;
+        case "right":    target =  refMatrix.Right;   break;
+        case "up":       target = -refMatrix.Up;      break;
+        case "down":     target =  refMatrix.Up;      break;
         default:
             Reply("ERR", $"Eje de empuje desconocido: {axis}");
             return;
@@ -220,6 +238,7 @@ private void HandleThrust(string[] p)
     int applied = 0;
     foreach (var t in Thrusters())
     {
+        if (!t.Enabled) t.Enabled = true;
         bool aligned = Vector3D.Dot(t.WorldMatrix.Forward, target) > 0.9;
         t.ThrustOverridePercentage = aligned ? value : 0f;
         if (aligned) applied++;

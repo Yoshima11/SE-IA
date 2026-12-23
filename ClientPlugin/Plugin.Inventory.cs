@@ -252,6 +252,21 @@ namespace ClientPlugin
             return $"{gas}: {pct:0}% de capacidad total{detail}";
         }
 
+        private static bool IsInventoryQuestion(string order)
+        {
+            var lower = RemoveAccents((order ?? "").ToLowerInvariant());
+
+            // No interceptar órdenes de fabricación/construcción ni preguntas sobre reglas/recetas/catálogo del juego
+            if (lower.Contains("fabri") || lower.Contains("constru") || lower.Contains("encola") ||
+                lower.Contains("del juego") || lower.Contains("en el juego") ||
+                lower.Contains("existen") || lower.Contains("receta") ||
+                lower.Contains("materiales lleva") || lower.Contains("cuesta hacer") ||
+                lower.Contains("necesito para") || lower.Contains("hace falta para"))
+                return false;
+
+            return IsQuestion(lower);
+        }
+
         private string TryAnswerInventoryQuery(string order, MyCubeGrid grid)
         {
             if (!IsInventoryQuestion(order)) return null;
@@ -260,15 +275,38 @@ namespace ClientPlugin
             if (terms.Count == 0) return null;
 
             var agg = GetInventoryAggregate(grid);
-            if (agg.Count == 0) return null;
-
             var matches = new List<(ItemAggregate item, int score)>();
+
             foreach (var kv in agg)
             {
                 int score = ScoreItemMatch(kv.Value, terms);
                 if (score > 0) matches.Add((kv.Value, score));
             }
-            if (matches.Count == 0) return null;
+
+            if (matches.Count == 0)
+            {
+                // Si el usuario preguntó por un ítem reconocido del juego pero hay 0 en la nave, confirmarlo en lugar de dejar que el LLM alucine
+                string matchedKnownItem = null;
+                foreach (var kv in ItemSynonyms)
+                {
+                    var keyNorm = NormalizeForMatch(kv.Key);
+                    foreach (var term in terms)
+                    {
+                        var t = NormalizeForMatch(term);
+                        if (keyNorm == t || kv.Value.Any(syn => NormalizeForMatch(syn) == t))
+                        {
+                            matchedKnownItem = kv.Key;
+                            break;
+                        }
+                    }
+                    if (matchedKnownItem != null) break;
+                }
+
+                if (matchedKnownItem != null)
+                    return $"No hay {matchedKnownItem} en los inventarios de la nave ni en tu traje (0).";
+
+                return null;
+            }
 
             matches.Sort((a, b) => b.score.CompareTo(a.score));
             var top = matches.Take(3).ToList();
@@ -305,11 +343,6 @@ namespace ClientPlugin
                    lower.Contains("tenemos") || lower.Contains("tiene") || lower.Contains("tienen") ||
                    lower.Contains("que ") || lower.Contains("qué ") ||
                    lower.Contains("cual") || lower.Contains("cuál");
-        }
-
-        private static bool IsInventoryQuestion(string order)
-        {
-            return IsQuestion(order.ToLowerInvariant());
         }
 
         private static List<string> ExtractInventorySearchTerms(string order)
@@ -761,6 +794,83 @@ namespace ClientPlugin
             // Si hay varios candidatos parecidos, devolver el top 4 para ofrecerlos al capitán
             var topSuggestions = scored.Take(4).Select(s => (s.subtypeId, s.displayName)).ToList();
             return (null, topSuggestions);
+        }
+
+        private static string BuildGameCatalogSummary(string query)
+        {
+            try
+            {
+                var defMgr = Sandbox.Definitions.MyDefinitionManager.Static;
+                if (defMgr == null) return "";
+
+                string q = NormalizeForMatch(query ?? "");
+
+                // 1. Consulta de receta / ingredientes de fabricación
+                bool asksRecipe = q.Contains("receta") || q.Contains("materiales lleva") ||
+                                  q.Contains("cuesta hacer") || q.Contains("necesito para") ||
+                                  q.Contains("hace falta para") || q.Contains("ingredientes");
+
+                if (asksRecipe)
+                {
+                    var bpDefs = defMgr.GetBlueprintDefinitions();
+                    var tokens = ExtractInventorySearchTerms(query);
+                    var recipeMatches = new List<string>();
+
+                    foreach (var bp in bpDefs)
+                    {
+                        if (bp == null || !bp.Public || bp.Prerequisites == null || bp.Prerequisites.Length == 0) continue;
+                        string sub = bp.Id.SubtypeName ?? "";
+                        string disp = bp.DisplayNameText ?? sub;
+                        string norm = NormalizeForMatch($"{sub} {disp}");
+
+                        bool hit = tokens.Any(t => norm.Contains(NormalizeForMatch(t))) ||
+                                   ItemSynonyms.Any(kv => norm.Contains(NormalizeForMatch(kv.Key)) &&
+                                                          kv.Value.Any(syn => tokens.Contains(NormalizeForMatch(syn))));
+                        if (!hit) continue;
+
+                        var reqs = bp.Prerequisites.Select(r => $"{(double)r.Amount:0.##}x {r.Id.SubtypeName}({r.Id.TypeId.ToString().Replace("MyObjectBuilder_", "")})");
+                        recipeMatches.Add($"{disp} ({sub}) requiere: {string.Join(", ", reqs)}");
+                        if (recipeMatches.Count >= 5) break;
+                    }
+
+                    if (recipeMatches.Count > 0)
+                        return "Recetas reales del juego: " + string.Join(" | ", recipeMatches);
+                }
+
+                // 2. Consulta de catálogo por categoría (minerales, lingotes, componentes, munición, herramientas)
+                bool filterOres   = q.Contains("mineral") || q.Contains("mena") || q.Contains("ore");
+                bool filterIngots = q.Contains("lingote") || q.Contains("ingot");
+                bool filterComps  = q.Contains("componente") || q.Contains("component");
+                bool filterAmmo   = q.Contains("municion") || q.Contains("bala") || q.Contains("ammo");
+                bool filterTools  = q.Contains("herramienta") || q.Contains("arma") || q.Contains("tool") || q.Contains("weapon");
+
+                if (!filterOres && !filterIngots && !filterComps && !filterAmmo && !filterTools)
+                    return "";
+
+                var defs = defMgr.GetPhysicalItemDefinitions();
+                var items = new List<string>();
+                foreach (var d in defs)
+                {
+                    if (d == null || !d.Public) continue;
+                    string typeId = d.Id.TypeId.ToString();
+                    string subId  = d.Id.SubtypeName ?? "";
+                    string disp   = d.DisplayNameText ?? subId;
+
+                    bool match =
+                        (filterOres   && typeId.EndsWith("Ore")) ||
+                        (filterIngots && typeId.EndsWith("Ingot")) ||
+                        (filterComps  && typeId.EndsWith("Component")) ||
+                        (filterAmmo   && typeId.EndsWith("AmmoMagazine")) ||
+                        (filterTools  && (typeId.EndsWith("PhysicalGunObject") || typeId.EndsWith("OxygenContainerObject") || typeId.EndsWith("GasContainerObject")));
+
+                    if (match)
+                        items.Add($"{disp} ({subId})");
+                }
+
+                if (items.Count == 0) return "";
+                return "Catálogo real del juego (definiciones activas): " + string.Join(", ", items.Distinct().Take(40));
+            }
+            catch { return ""; }
         }
     }
 }

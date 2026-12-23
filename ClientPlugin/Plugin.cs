@@ -38,6 +38,15 @@ namespace ClientPlugin
         private readonly ConcurrentQueue<(string text, string targetGrid)> _outputQueue = new();
         private readonly ConcurrentQueue<(string planJson, string orderText, string targetGrid, int step, string observations)> _planQueue = new();
 
+        private sealed class ScheduledAction
+        {
+            public DateTime ExecuteAtUtc;
+            public string ActionJson;
+            public string TargetGrid;
+            public string Description;
+        }
+        private readonly List<ScheduledAction> _scheduledActions = new();
+
         private bool _inferenceBusy;
         private bool _chatSubscribed;
         private bool _dumped;
@@ -112,6 +121,8 @@ namespace ClientPlugin
             try
             {
                 PollStateFromLastPb();
+                ProcessActiveSequences();
+                ProcessScheduledActions();
                 CheckGridAlerts();
 
                 if (_inputQueue.TryDequeue(out var ord) && !_inferenceBusy)
@@ -123,10 +134,18 @@ namespace ClientPlugin
                     if (lowerTrim == "nueva charla" || lowerTrim == "olvida todo" || lowerTrim == "limpiar memoria" || lowerTrim == "reset")
                     {
                         ClearChatHistory("comando manual");
-                        ShowChat("Memoria de conversación reiniciada.");
+                        _activeSequences.Clear();
+                        _scheduledActions.Clear();
+                        ShowChat("Memoria de conversación y secuencias reiniciadas.");
                         return;
                     }
-
+                    if (lowerTrim == "cancela secuencia" || lowerTrim == "cancelar secuencia" || lowerTrim == "detener secuencia" || lowerTrim == "abortar")
+                    {
+                        int cancelled = _activeSequences.Count;
+                        _activeSequences.Clear();
+                        ShowChat(cancelled > 0 ? $"Secuencias canceladas ({cancelled})." : "No había secuencias activas.");
+                        return;
+                    }
                     var (pb, grid) = FindTarget(targetGrid);
                     string gridName = grid?.DisplayName;
                     long gridId = grid?.EntityId ?? 0;
@@ -145,6 +164,14 @@ namespace ClientPlugin
                             _outputQueue.Enqueue((localAnswer, gridName));
                             answeredLocally = true;
                         }
+                    }
+
+                    if (!answeredLocally && grid != null && TryStartLearnedSequence(text, grid, out string seqMsg))
+                    {
+                        Dbg($"[sequence] Secuencia aprendida iniciada: {seqMsg}");
+                        RecordChatTurn(gridId, text, $"SEQUENCE: {seqMsg}");
+                        _outputQueue.Enqueue((seqMsg, gridName));
+                        answeredLocally = true;
                     }
 
                     if (!answeredLocally)
@@ -233,6 +260,35 @@ namespace ClientPlugin
 
         private static string BuildChatMl(string system, string user) =>
             $"<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n";
+
+        private void ProcessScheduledActions()
+        {
+            if (_scheduledActions.Count == 0) return;
+
+            var now = DateTime.UtcNow;
+            var due = new List<ScheduledAction>();
+            for (int i = _scheduledActions.Count - 1; i >= 0; i--)
+            {
+                if (_scheduledActions[i].ExecuteAtUtc <= now)
+                {
+                    due.Add(_scheduledActions[i]);
+                    _scheduledActions.RemoveAt(i);
+                }
+            }
+
+            // Ejecutar en orden cronológico original
+            due.Reverse();
+            foreach (var item in due)
+            {
+                var (_, grid) = FindTarget(item.TargetGrid, silent: true);
+                if (grid == null) continue;
+
+                Dbg($"[schedule] Ejecutando paso diferido: {item.ActionJson}");
+                var res = ExecutePlan(item.ActionJson, grid, out bool sentToPb);
+                if (!sentToPb && res.Count > 0)
+                    FormatAndShowResponse(res);
+            }
+        }
 
         private List<string> TryExecuteInspectActions(string json, MyCubeGrid grid)
         {

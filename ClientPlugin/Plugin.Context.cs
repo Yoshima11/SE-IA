@@ -206,17 +206,20 @@ namespace ClientPlugin
             var sb = new StringBuilder();
             sb.AppendLine(BuildGridSummary(allBlocks));
 
-            // 2. Grupos
+
+            // 2. Grupos: si el usuario menciona "grupo"/"grupos", mostrar todos los grupos de la grilla;
+            // si no, filtrar los que coincidan con algún término de búsqueda
             var groups = GetGridGroups(grid);
             if (groups.Count > 0)
             {
+                bool asksForGroup = searchTerms.Contains("grupo") || searchTerms.Contains("grupos");
                 var groupLines = new List<string>();
                 var tmp = new List<IMyTerminalBlock>();
                 foreach (var grp in groups)
                 {
                     if (grp == null || string.IsNullOrEmpty(grp.Name)) continue;
                     string grpLower = RemoveAccents(grp.Name.ToLowerInvariant());
-                    bool groupMatches = !hasTypeFilter || searchTerms.Any(t => grpLower.Contains(t));
+                    bool groupMatches = asksForGroup || !hasTypeFilter || searchTerms.Any(t => grpLower.Contains(t));
                     if (!groupMatches) continue;
                     tmp.Clear();
                     grp.GetBlocks(tmp);
@@ -229,14 +232,22 @@ namespace ClientPlugin
                 }
             }
 
-            // 3. Bloques: si hay filtro de tipo, solo los del tipo; si no, los más relevantes
+            // 3. Bloques: si hay filtro de tipo, filtrar y ordenar por relevancia (coincidencia de nombre primero)
             var selected = new List<MyCubeBlock>();
             if (hasTypeFilter)
             {
+                var matched = new List<(int score, MyCubeBlock block)>();
                 foreach (var b in allBlocks)
-                    if (BlockMatchesTypeFilter(b, searchTerms)) selected.Add(b);
-                if (selected.Count > MaxBlocksInFilteredContext)
-                    selected = selected.Take(MaxBlocksInFilteredContext).ToList();
+                {
+                    if (b is IMyTerminalBlock tb && IsProtectedPb(b)) continue;
+                    if (BlockMatchesTypeFilter(b, searchTerms))
+                        matched.Add((ScoreBlockForContext(b, searchTerms), b));
+                }
+
+                selected = matched.OrderByDescending(x => x.score)
+                                  .Take(MaxBlocksInFilteredContext)
+                                  .Select(x => x.block)
+                                  .ToList();
             }
             else
             {
@@ -250,7 +261,8 @@ namespace ClientPlugin
                 }
                 selected = scored.OrderByDescending(x => x.score)
                                  .Take(MaxBlocksInFullContext)
-                                 .Select(x => x.block).ToList();
+                                 .Select(x => x.block)
+                                 .ToList();
             }
 
             if (selected.Count > 0)
@@ -874,6 +886,133 @@ namespace ClientPlugin
                 state += $"|{(b.IsFunctional ? "DMG" : "BROKEN")}:{hp:0}%";
             }
             return state;
+        }
+
+        private string BuildTacticalTelemetry(MyCubeGrid grid)
+        {
+            if (grid == null) return "";
+
+            var sb = new StringBuilder();
+            sb.AppendLine($"Nave/Base: '{grid.DisplayName}'");
+
+            // 1. Energía y autonomía
+            float batCur = 0f, batMax = 0f, batIn = 0f, batOut = 0f;
+            float genOut = 0f, genMax = 0f;
+            double h2Cur = 0, h2Cap = 0, o2Cur = 0, o2Cap = 0;
+            int damaged = 0, emptyTurrets = 0, totalTurrets = 0;
+            var queueItems = new List<string>();
+            int activeRefineries = 0, totalRefineries = 0;
+
+            foreach (var b in GetConstructBlocks(grid))
+            {
+                if (b.SlimBlock != null && !b.SlimBlock.IsFullIntegrity) damaged++;
+
+                if (b is IMyBatteryBlock bat)
+                {
+                    batCur += bat.CurrentStoredPower;
+                    batMax += bat.MaxStoredPower;
+                    batIn += bat.CurrentInput;
+                    batOut += bat.CurrentOutput;
+                }
+                else if (b is IMyPowerProducer prod)
+                {
+                    genOut += prod.CurrentOutput;
+                    genMax += prod.MaxOutput;
+                }
+                else if (b is IMyGasTank tank)
+                {
+                    string sub = "";
+                    try { sub = b.BlockDefinition.Id.SubtypeName ?? ""; } catch { }
+                    if (sub.IndexOf("Hydrogen", StringComparison.OrdinalIgnoreCase) >= 0)
+                    { h2Cap += tank.Capacity; h2Cur += tank.Capacity * tank.FilledRatio; }
+                    else
+                    { o2Cap += tank.Capacity; o2Cur += tank.Capacity * tank.FilledRatio; }
+                }
+                else if (b is IMyRefinery refi)
+                {
+                    totalRefineries++;
+                    if (refi.Enabled && refi.IsProducing) activeRefineries++;
+                }
+                else if (b is IMyAssembler asm && asm.Enabled && !asm.IsQueueEmpty)
+                {
+                    var q = new List<Sandbox.ModAPI.Ingame.MyProductionItem>();
+                    asm.GetQueue(q);
+                    foreach (var qi in q.Take(4))
+                        queueItems.Add($"{qi.BlueprintId.SubtypeName} x{(double)qi.Amount:0}");
+                }
+                else if (b is IMyLargeTurretBase turret)
+                {
+                    totalTurrets++;
+                    bool hasAmmo = turret.HasInventory && turret.GetInventory(0)?.ItemCount > 0;
+                    if (!hasAmmo) emptyTurrets++;
+                }
+            }
+
+            if (batMax > 0f || genMax > 0f)
+            {
+                float netMw = batIn - batOut;
+                string autonomy = "";
+                if (batMax > 0f)
+                {
+                    if (netMw < -0.01f)
+                    {
+                        double hours = batCur / Math.Abs(netMw);
+                        autonomy = hours >= 1.0 ? $" | Autonomía baterías: ~{hours:0.1} h" : $" | Autonomía baterías: ~{(hours * 60.0):0} min";
+                    }
+                    else if (netMw > 0.01f && batCur < batMax)
+                    {
+                        double hours = (batMax - batCur) / netMw;
+                        autonomy = $" | Carga completa en: ~{hours:0.1} h";
+                    }
+                    else
+                    {
+                        autonomy = " | Balance energético estable";
+                    }
+                }
+                sb.AppendLine($"Energía: Baterías {(batMax > 0 ? (batCur / batMax * 100f) : 0):0}% ({batCur:0.0}/{batMax:0.0} MWh) | Generación {genOut:0.0}/{genMax:0.0} MW | Balance neto baterías {netMw:+0.00;-0.00;0.00} MW{autonomy}");
+            }
+
+            if (h2Cap > 0 || o2Cap > 0)
+            {
+                var gasParts = new List<string>();
+                if (h2Cap > 0) gasParts.Add($"H2 {(h2Cur / h2Cap * 100.0):0}% ({h2Cur:0}/{h2Cap:0} L)");
+                if (o2Cap > 0) gasParts.Add($"O2 {(o2Cur / o2Cap * 100.0):0}% ({o2Cur:0}/{o2Cap:0} L)");
+                sb.AppendLine("Gases: " + string.Join(" | ", gasParts));
+            }
+
+            if (totalRefineries > 0 || queueItems.Count > 0)
+            {
+                string qStr = queueItems.Count > 0 ? string.Join(", ", queueItems.Take(6)) : "cola vacía";
+                sb.AppendLine($"Producción: Refinerías activas {activeRefineries}/{totalRefineries} | Ensambladores: {qStr}");
+            }
+
+            if (totalTurrets > 0 || damaged > 0)
+            {
+                sb.AppendLine($"Defensa/Integridad: {damaged} bloques dañados | Torretas {totalTurrets - emptyTurrets}/{totalTurrets} con munición");
+            }
+
+            // 2. Inventario clasificado (Lingotes, Minerales, Componentes)
+            var agg = GetInventoryAggregate(grid);
+            if (agg.Count > 0)
+            {
+                var ingots = new List<string>();
+                var ores = new List<string>();
+                var comps = new List<string>();
+
+                foreach (var kv in agg.Values.OrderByDescending(x => x.TotalAmount))
+                {
+                    string entry = $"{kv.SubtypeId}:{FormatAmount(kv.TotalAmount)}";
+                    if (kv.TypeId.Contains("Ingot") && ingots.Count < 10) ingots.Add(entry);
+                    else if (kv.TypeId.Contains("Ore") && ores.Count < 8) ores.Add(entry);
+                    else if (kv.TypeId.Contains("Component") && comps.Count < 12) comps.Add(entry);
+                }
+
+                if (ingots.Count > 0) sb.AppendLine("Lingotes: " + string.Join(", ", ingots));
+                if (ores.Count > 0)   sb.AppendLine("Minerales: " + string.Join(", ", ores));
+                if (comps.Count > 0)  sb.AppendLine("Componentes: " + string.Join(", ", comps));
+            }
+
+            return sb.ToString().TrimEnd();
         }
     }
 }

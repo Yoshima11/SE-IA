@@ -21,11 +21,16 @@ namespace ClientPlugin
             "3. Flight: {\"action\":\"THRUST\",\"axis\":\"forward|backward|left|right|up|down\",\"value\":0.0-1.0} | {\"action\":\"GYRO\",\"pitch\":-1..1,\"yaw\":-1..1,\"roll\":-1..1} | {\"action\":\"STOP\"}\n" +
             "4. Craft: {\"action\":\"PRODUCE\",\"block\":\"A1\",\"item\":\"SteelPlate|Construction|InteriorPlate|MetalGrid|LargeTube|SmallTube|Motor|Display|Computer|SolarCell|PowerCell|RadioCommunicationComponent|DetectorComponent|Explosives|MedicalComponent|Reactor|Thrust|GravityGeneratorComponent|HydrogenBottle|OxygenBottle|SemiAutoPistolItem|AutomaticRifleItem|RocketLauncherItem|WelderItem|AngleGrinderItem|HandDrillItem|GatlingAmmo|Missile200mm|AutocannonAmmo|ArtilleryAmmo|RailgunAmmo\",\"count\":50} | {\"action\":\"DISASSEMBLE\",\"block\":\"A1\",\"item\":\"SteelPlate\",\"count\":10} | {\"action\":\"CLEAR_QUEUE\",\"block\":\"A1\",\"item\":\"ALL\"}\n" +
             "5. Cargo: {\"action\":\"MOVE_ITEMS\",\"from\":\"K1\",\"to\":\"K2\",\"item\":\"SteelPlate\",\"count\":100} | {\"action\":\"DEPOSIT_ALL\",\"to\":\"K1\"} | {\"action\":\"TAKE_ITEMS\",\"item\":\"SteelPlate\",\"count\":50}\n" +
-            "6. Ship: {\"action\":\"POWER_PROFILE\",\"mode\":\"combat|save|normal\"} | {\"action\":\"ALERTS\",\"enabled\":true|false} | {\"action\":\"REPORT_STATUS\"} | {\"action\":\"REPORT_DAMAGE\"} | {\"action\":\"LIST_BLOCKS\"}\n" +
+            "6. Ship & Macros: {\"action\":\"POWER_PROFILE\",\"mode\":\"combat|save|normal\"} | {\"action\":\"WAIT\",\"seconds\":4} | {\"action\":\"SAVE_SEQUENCE\",\"name\":\"protocolo de salida\",\"steps\":[...]} | {\"action\":\"REPORT_STATUS\"} | {\"action\":\"REPORT_DAMAGE\"}\n" +
             "7. Inspect (ReAct step): {\"action\":\"INSPECT_BLOCK\",\"block\":\"O1\"} | {\"action\":\"INSPECT_INVENTORY\",\"block\":\"K1\"}\n" +
             "8. Answer: {\"action\":\"SAY\",\"text\":\"<Spanish answer>\"} | {\"action\":\"CHAT\"} | {\"action\":\"NONE\"}\n" +
             "\n" +
             "## RULES\n" +
+            "- For multi-step procedures with delays or loops, output the ordered actions in ONE JSON array separated by {\"action\":\"WAIT\",\"seconds\":<n>} steps (add \"repeat\":<count> if the user asks to repeat the cycle). Use ONLY block codes from Blocks.\n" +
+            "- If the user asks to save/remember a procedure (e.g. 'guarda esta secuencia como X'), use 'Recent conversation' or the order to output {\"action\":\"SAVE_SEQUENCE\",\"name\":\"X\",\"steps\":[...]}.\n" +
+            "- Any DO, SET, THRUST, or STOP action supports optional \"delay\": <sec>, \"repeat\": <count>, and \"interval\": <sec> for timed loops (e.g. extend now and retract at 6s, repeat 10 times every 12s -> [{\"action\":\"DO\",\"blocks\":[\"P1\"],\"cmd\":\"Extend\",\"repeat\":10,\"interval\":12},{\"action\":\"DO\",\"blocks\":[\"P1\"],\"cmd\":\"Retract\",\"delay\":6,\"repeat\":10,\"interval\":12}]).\n" +
+            "- For questions about game items, ores, ingots, recipes, or tactical advice not listed in Blocks, ALWAYS output [{\"action\":\"CHAT\"}] (NEVER guess with SAY).\n" +
+            "- For simple factual state questions visible in Blocks, use SAY. For tactical analysis, battery autonomy, resource shortages, mining advice, or open conversation, output [{\"action\":\"CHAT\"}].\n" +
             "- Prefer full [Assembler] over [BasicAssembler] or [SurvivalKit] when crafting items.\n" +
             "- For PRODUCE/DISASSEMBLE, preserve the EXACT count requested by the user and map the item to its exact English subtype (e.g. bombonas de hidrógeno -> HydrogenBottle, bombonas de oxígeno -> OxygenBottle, pistolas -> SemiAutoPistolItem, rifles -> AutomaticRifleItem, tubo de acero grande -> LargeTube).\n" +
             "- CRITICAL: When 'Observations' is present in the input, DO NOT call INSPECT_BLOCK or INSPECT_INVENTORY again for the same block. Use the data in 'Observations' to output the final action (SET, DO, MOVE_ITEMS, or SAY in Spanish).\n" +
@@ -41,6 +46,11 @@ namespace ClientPlugin
             "- For questions about state, calculate the answer from Blocks and use SAY.\n" +
             "\n" +
             "## EXAMPLES\n" +
+            "Blocks:\n" +
+            "- P1 [Piston|ON|Velocity:2(-5..5)|Pos:0/10(0..10)] (Pistón 1)\n" +
+            "Order: extiende el pistón y retráelo a los 6 segundos, repite 10 veces\n" +
+            "[{\"action\":\"DO\",\"blocks\":[\"P1\"],\"cmd\":\"Extend\",\"repeat\":10},{\"action\":\"WAIT\",\"seconds\":6},{\"action\":\"DO\",\"blocks\":[\"P1\"],\"cmd\":\"Retract\"},{\"action\":\"WAIT\",\"seconds\":6}]\n" +
+            "\n" +
             "Blocks:\n" +
             "- A1 [BasicAssembler|Idle|Assemble] (Ensamblador Básico)\n" +
             "- A2 [Assembler|Idle|Assemble] (Ensamblador)\n" +
@@ -113,7 +123,7 @@ namespace ClientPlugin
             }
 
             sb.Append($"Order: {order}");
-            return GenerateShort(PlannerSystemPrompt, sb.ToString(), maxNewTokens: 900);
+            return GenerateShort(PlannerSystemPrompt, sb.ToString(), maxNewTokens: 1400);
         }
     }
 }

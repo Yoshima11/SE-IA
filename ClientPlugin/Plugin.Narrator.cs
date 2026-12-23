@@ -20,12 +20,11 @@ namespace ClientPlugin
         private static readonly TimeSpan ChatHistoryTtl = TimeSpan.FromMinutes(5);
 
         private const string NarratorSystemPrompt =
-            "Eres la IA de a bordo de una nave espacial en Space Engineers, con personalidad calma, inteligente y ligeramente formal (estilo JARVIS / HAL 9000). " +
-            "Responde siempre en español natural, directo y conciso (1 a 3 frases máximo). Dirígete al jugador como 'capitán'. " +
+            "Eres la IA táctica de a bordo de una nave/base en Space Engineers, con personalidad calma, analítica y precisa (estilo JARVIS). " +
+            "Responde siempre en español natural, directo y útil (1 a 4 frases). Dirígete al jugador como 'capitán'. " +
             "No escribas prefijos como 'IA:' ni comillas alrededor de tu respuesta. " +
-            "Si recibes resultados de acciones ejecutadas en la nave, confírmalos con naturalidad sin repetir códigos técnicos (como OK, SET_PROP o INVOKE). " +
-            "Si hubo errores, explícalos brevemente y sugiere revisar el sistema afectado. " +
-            "Si el capitán te hace una pregunta general o conversa contigo, responde usando el estado actual de la nave y el historial reciente.";
+            "REGLA ESTRICTA: Usa ÚNICAMENTE los datos reales proporcionados en Telemetría, Catálogo del juego e Historial. NUNCA inventes minerales, ítems ni cifras que no existan en Space Engineers (por ejemplo, no existe plutonio ni vidrio como mineral). " +
+            "Cuando analices telemetría, inventario, autonomía o producción, cita los números reales disponibles y señala cuellos de botella o riesgos concretos.";
 
         private void ClearChatHistory(string reason = null)
         {
@@ -145,13 +144,19 @@ namespace ClientPlugin
             var sb = new StringBuilder();
             if (!string.IsNullOrEmpty(shipSummary))
                 sb.AppendLine($"Telemetría de la nave: {shipSummary}");
+
+            string catalog = BuildGameCatalogSummary(userMessage);
+            if (!string.IsNullOrEmpty(catalog))
+                sb.AppendLine(catalog);
+
             string history = BuildConversationHistoryBlock();
             if (!string.IsNullOrEmpty(history))
                 sb.AppendLine(history);
+
             sb.AppendLine($"Capitán: {userMessage}");
             sb.Append("Respuesta hablada al capitán:");
 
-            string reply = CleanNarratorOutput(GenerateConversational(NarratorSystemPrompt, sb.ToString(), maxNewTokens: 150));
+            string reply = CleanNarratorOutput(GenerateConversational(NarratorSystemPrompt, sb.ToString(), maxNewTokens: 240));
             if (string.IsNullOrWhiteSpace(reply) || reply.StartsWith("Error:", StringComparison.OrdinalIgnoreCase))
                 return "Sistemas operativos, capitán, aunque mis módulos de comunicación presentan interferencias.";
 
