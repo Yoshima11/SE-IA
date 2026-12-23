@@ -17,6 +17,29 @@ namespace ClientPlugin
         private string _lastOrderText = "";
         private string _lastShipSummary = "";
 
+        private (string token, string resolvedName, long? entityId) ResolveTarget(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+                return (raw, raw, null);
+
+            if (_blockCodeToId.TryGetValue(raw, out long idByCode))
+            {
+                _blockCodeMap.TryGetValue(raw, out var realName);
+                return (raw, realName ?? raw, idByCode);
+            }
+
+            if (_blockCodeMap.TryGetValue(raw, out var mappedName))
+            {
+                _blockNameToId.TryGetValue(mappedName, out long idByName);
+                return (raw, mappedName, idByName != 0 ? idByName : null);
+            }
+
+            if (_blockNameToId.TryGetValue(raw, out long idDirect))
+                return (raw, raw, idDirect);
+
+            return (raw, raw, null);
+        }
+
         private List<string> ExecutePlan(string json, MyCubeGrid grid, out bool sentToPb)
         {
             sentToPb = false;
@@ -28,8 +51,65 @@ namespace ClientPlugin
 
             if (actions.Count == 0)
             {
+                _ordersWithNoAction++;
                 localFeedback.Add("ERR|No pude interpretar esa orden");
                 return localFeedback;
+            }
+
+            void AddUniqueCommand(string cmd)
+            {
+                if (!string.IsNullOrEmpty(cmd) && !commands.Contains(cmd))
+                    commands.Add(cmd);
+            }
+
+            List<(string raw, string resolvedName, long? entityId)> GetTargetBlocks(string objJson)
+            {
+                var list = ExtractStringArray(objJson, "blocks");
+                if (list.Count == 0)
+                {
+                    var single = Extract(objJson, "block");
+                    if (!string.IsNullOrEmpty(single) && single != "0")
+                        list.Add(single);
+                }
+
+                var resolved = new List<(string raw, string resolvedName, long? entityId)>();
+                foreach (var item in list)
+                    resolved.Add(ResolveTarget(item));
+                return resolved;
+            }
+
+            void HandleBlockCommand((string raw, string resolvedName, long? entityId) target, string method)
+            {
+                var matchedGroup = GetGridGroups(grid).FirstOrDefault(
+                    g => g != null && g.Name.Equals(target.resolvedName, StringComparison.OrdinalIgnoreCase));
+
+                if (matchedGroup != null)
+                {
+                    invokedGroup = true;
+                    var groupBlocks = new List<IMyTerminalBlock>();
+                    matchedGroup.GetBlocks(groupBlocks);
+                    bool anySupports = MethodCatalog.TryGetValue(method, out var reqIface)
+                        && groupBlocks.OfType<MyCubeBlock>().Any(cb => BlockImplementsInterface(cb, reqIface));
+
+                    if (!anySupports)
+                    {
+                        Dbg($"Ignorado '{method}' en grupo '{target.resolvedName}': ningún bloque soporta esa interfaz.");
+                        return;
+                    }
+                    AddUniqueCommand($"INVOKE|{target.resolvedName}|{method}");
+                    return;
+                }
+
+                if (invokedGroup) return;
+
+                var block = FindBlockByCodeOrName(grid, target.raw);
+                if (block == null) { localFeedback.Add($"ERR|Bloque o grupo '{target.resolvedName}' no encontrado"); return; }
+                if (!ValidateInvoke(grid, target.raw, method, out var err)) { localFeedback.Add($"ERR|{err}"); return; }
+
+                if (target.entityId.HasValue)
+                    AddUniqueCommand($"INVOKE_ID|{target.entityId.Value}|{method}");
+                else
+                    AddUniqueCommand($"INVOKE|{target.resolvedName}|{method}");
             }
 
             foreach (var a in actions)
@@ -55,77 +135,121 @@ namespace ClientPlugin
                         break;
                     }
 
+                    case "SAY":
                     case "ANSWER":
                     {
                         var text = Extract(a, "text");
                         if (!string.IsNullOrEmpty(text) && text != "0")
-                            localFeedback.Add("OK|" + text);
+                            localFeedback.Add("SAY|" + text);
+                        break;
+                    }
+
+                    case "DO":
+                    case "INVOKE":
+                    {
+                        var method = Extract(a, "cmd");
+                        if (string.IsNullOrEmpty(method) || method == "0")
+                            method = Extract(a, "method");
+
+                        foreach (var target in GetTargetBlocks(a))
+                            HandleBlockCommand(target, method);
+                        break;
+                    }
+
+                    case "SET":
+                    case "SET_PROPERTY":
+                    {
+                        var rawProp = Extract(a, "prop");
+                        if (string.IsNullOrEmpty(rawProp) || rawProp == "0")
+                            rawProp = Extract(a, "property");
+                        var prop = NormalizePropertyName(rawProp);
+
+                        var value = Extract(a, "val");
+                        if (string.IsNullOrEmpty(value))
+                            value = Extract(a, "value");
+
+                        var type = Extract(a, "type");
+                        if (string.IsNullOrEmpty(type) || type == "0")
+                            type = InferPropertyType(prop, value);
+
+                        if (type == "bool")
+                            value = (value == "1" || value.Equals("true", StringComparison.OrdinalIgnoreCase)) ? "true" : "false";
+                        else if (type == "color" || prop == "Color")
+                            value = NormalizeColorValue(value);
+                        else if (type == "float")
+                            value = ClampPropertyValue(prop, value);
+
+                        foreach (var target in GetTargetBlocks(a))
+                        {
+                            if (target.entityId.HasValue)
+                                AddUniqueCommand($"SET_PROP_ID|{target.entityId.Value}|{prop}|{type}|{value}");
+                            else
+                                AddUniqueCommand($"SET_PROP|{target.resolvedName}|{prop}|{type}|{value}");
+                        }
                         break;
                     }
 
                     case "PRODUCE":
                     {
-                        var blockName = Extract(a, "block");
-                        if (string.IsNullOrEmpty(blockName) || blockName == "0") blockName = "auto";
+                        var resolved = ResolveTarget(Extract(a, "block"));
+                        var blockName = string.IsNullOrEmpty(resolved.resolvedName) || resolved.resolvedName == "0" ? "auto" : resolved.resolvedName;
                         var rawItem = Extract(a, "item");
                         var countStr = Extract(a, "count");
 
                         if (countStr == "0")
                         {
-                            commands.Add($"CLEAR_QUEUE|{blockName}|ALL");
+                            AddUniqueCommand($"CLEAR_QUEUE|{blockName}|ALL");
                             break;
                         }
                         if (string.IsNullOrEmpty(countStr)) countStr = "1";
 
-                        string bpSubtype = ResolveBlueprintSubtype(rawItem);
-                        commands.Add($"PRODUCE|{blockName}|{bpSubtype}|{countStr}");
+                        AddUniqueCommand($"PRODUCE|{blockName}|{ResolveBlueprintSubtype(rawItem)}|{countStr}");
                         break;
                     }
 
                     case "DISASSEMBLE":
                     {
-                        var blockName = Extract(a, "block");
-                        if (string.IsNullOrEmpty(blockName) || blockName == "0") blockName = "auto";
+                        var resolved = ResolveTarget(Extract(a, "block"));
+                        var blockName = string.IsNullOrEmpty(resolved.resolvedName) || resolved.resolvedName == "0" ? "auto" : resolved.resolvedName;
                         var rawItem = Extract(a, "item");
                         var countStr = Extract(a, "count");
                         if (string.IsNullOrEmpty(countStr) || countStr == "0") countStr = "1";
 
-                        string bpSubtype = ResolveBlueprintSubtype(rawItem);
-                        commands.Add($"DISASSEMBLE|{blockName}|{bpSubtype}|{countStr}");
+                        AddUniqueCommand($"DISASSEMBLE|{blockName}|{ResolveBlueprintSubtype(rawItem)}|{countStr}");
                         break;
                     }
 
                     case "CLEAR_QUEUE":
                     {
-                        var blockName = Extract(a, "block");
-                        if (string.IsNullOrEmpty(blockName) || blockName == "0") blockName = "auto";
+                        var resolved = ResolveTarget(Extract(a, "block"));
+                        var blockName = string.IsNullOrEmpty(resolved.resolvedName) || resolved.resolvedName == "0" ? "auto" : resolved.resolvedName;
                         var rawItem = Extract(a, "item");
                         string itemSub = (string.IsNullOrEmpty(rawItem) || rawItem == "0" || rawItem.Equals("ALL", StringComparison.OrdinalIgnoreCase))
                             ? "ALL"
                             : ResolveBlueprintSubtype(rawItem);
 
-                        commands.Add($"CLEAR_QUEUE|{blockName}|{itemSub}");
+                        AddUniqueCommand($"CLEAR_QUEUE|{blockName}|{itemSub}");
                         break;
                     }
 
                     case "MOVE_ITEMS":
                     {
-                        var srcBlock = Extract(a, "from");
-                        if (string.IsNullOrEmpty(srcBlock) || srcBlock == "0") srcBlock = "auto";
-                        var dstBlock = Extract(a, "to");
+                        var src = ResolveTarget(Extract(a, "from"));
+                        var dst = ResolveTarget(Extract(a, "to"));
+                        var srcBlock = string.IsNullOrEmpty(src.resolvedName) || src.resolvedName == "0" ? "auto" : src.resolvedName;
+                        var dstBlock = string.IsNullOrEmpty(dst.resolvedName) || dst.resolvedName == "0" ? "auto" : dst.resolvedName;
                         var rawItem = Extract(a, "item");
                         var countStr = Extract(a, "count");
                         if (string.IsNullOrEmpty(countStr)) countStr = "0";
 
-                        string itemSubtype = ResolveItemSubtype(rawItem);
-                        commands.Add($"MOVE|{srcBlock}|{dstBlock}|{itemSubtype}|{countStr}");
+                        AddUniqueCommand($"MOVE|{srcBlock}|{dstBlock}|{ResolveItemSubtype(rawItem)}|{countStr}");
                         break;
                     }
 
                     case "DEPOSIT_ALL":
                     {
-                        var dstBlock = Extract(a, "to");
-                        if (string.IsNullOrEmpty(dstBlock) || dstBlock == "0") dstBlock = "auto";
+                        var dst = ResolveTarget(Extract(a, "to"));
+                        var dstBlock = string.IsNullOrEmpty(dst.resolvedName) || dst.resolvedName == "0" ? "auto" : dst.resolvedName;
                         localFeedback.Add(DepositAllPlayerItems(grid, dstBlock));
                         break;
                     }
@@ -138,8 +262,7 @@ namespace ClientPlugin
                         float.TryParse(countStr, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out count);
                         if (count <= 0f) count = 10f;
 
-                        string itemSubtype = ResolveItemSubtype(rawItem);
-                        localFeedback.Add(GiveItemsToPlayer(grid, itemSubtype, count));
+                        localFeedback.Add(GiveItemsToPlayer(grid, ResolveItemSubtype(rawItem), count));
                         break;
                     }
 
@@ -154,58 +277,25 @@ namespace ClientPlugin
                         if (!listedBlocks) { listedBlocks = true; ShowBlockList(grid.DisplayName); }
                         break;
 
-                    case "INVOKE":
-                    {
-                        var blockName = Extract(a, "block");
-                        var method = Extract(a, "method");
-                        bool isGroup = GetGridGroups(grid).Any(g => g != null && g.Name.Equals(blockName, StringComparison.OrdinalIgnoreCase));
-
-                        if (isGroup)
-                        {
-                            invokedGroup = true;
-                            commands.Add($"INVOKE|{blockName}|{method}");
-                        }
-                        else
-                        {
-                            if (invokedGroup) break;
-                            var block = FindBlockInGrid(grid, blockName);
-                            if (block == null) { localFeedback.Add($"ERR|Bloque o grupo '{blockName}' no encontrado"); break; }
-                            if (!ValidateInvoke(grid, blockName, method, out var err)) { localFeedback.Add($"ERR|{err}"); break; }
-                            commands.Add($"INVOKE|{blockName}|{method}");
-                        }
-                        break;
-                    }
-
-                    case "SET_PROPERTY":
-                    {
-                        var blockName = Extract(a, "block");
-                        var prop = NormalizePropertyName(Extract(a, "property"));
-                        var type = Extract(a, "type");
-                        var value = Extract(a, "value");
-
-                        if (string.IsNullOrEmpty(type) || type == "0")
-                            type = InferPropertyType(prop, value);
-
-                        if (type == "color" || prop == "Color") value = NormalizeColorValue(value);
-                        else if (type == "float") value = ClampPropertyValue(prop, value);
-
-                        commands.Add($"SET_PROP|{blockName}|{prop}|{type}|{value}");
-                        break;
-                    }
-
                     case "GET_PROPERTY":
                     {
-                        var blockName = Extract(a, "block");
+                        var target = ResolveTarget(Extract(a, "block"));
                         var prop = NormalizePropertyName(Extract(a, "property"));
-                        commands.Add($"GET_PROP|{blockName}|{prop}");
+                        if (target.entityId.HasValue)
+                            AddUniqueCommand($"GET_PROP_ID|{target.entityId.Value}|{prop}");
+                        else
+                            AddUniqueCommand($"GET_PROP|{target.resolvedName}|{prop}");
                         break;
                     }
 
                     case "LIST_PROPERTIES":
                     {
-                        if (commands.Any(c => c.StartsWith("LIST_PROPS|"))) break;
-                        var blockName = Extract(a, "block");
-                        commands.Add($"LIST_PROPS|{blockName}");
+                        if (commands.Any(c => c.StartsWith("LIST_PROPS"))) break;
+                        var target = ResolveTarget(Extract(a, "block"));
+                        if (target.entityId.HasValue)
+                            AddUniqueCommand($"LIST_PROPS_ID|{target.entityId.Value}");
+                        else
+                            AddUniqueCommand($"LIST_PROPS|{target.resolvedName}");
                         break;
                     }
 
@@ -213,7 +303,7 @@ namespace ClientPlugin
                     {
                         var axis = Extract(a, "axis");
                         var value = ClampPropertyValue("ThrustOverridePercentage", Extract(a, "value"));
-                        commands.Add($"THRUST|{axis}|{value}");
+                        AddUniqueCommand($"THRUST|{axis}|{value}");
                         break;
                     }
 
@@ -222,19 +312,19 @@ namespace ClientPlugin
                         var p = Extract(a, "pitch");
                         var y = Extract(a, "yaw");
                         var r = Extract(a, "roll");
-                        commands.Add($"GYRO|{p}|{y}|{r}");
+                        AddUniqueCommand($"GYRO|{p}|{y}|{r}");
                         break;
                     }
 
                     case "STOP":
-                        commands.Add("STOP");
+                        AddUniqueCommand("STOP");
                         break;
 
                     case "LIGHTS":
                     {
                         var onVal = Extract(a, "on");
                         var on = onVal.Equals("true", StringComparison.OrdinalIgnoreCase) ? "true" : "false";
-                        commands.Add($"LIGHTS|{on}");
+                        AddUniqueCommand($"LIGHTS|{on}");
                         break;
                     }
 
@@ -266,10 +356,30 @@ namespace ClientPlugin
                         break;
 
                     default:
+                    {
+                        string normalizedAct = act.Replace("_", "");
+                        var matchedMethod = MethodCatalog.Keys
+                            .FirstOrDefault(m => m.Equals(normalizedAct, StringComparison.OrdinalIgnoreCase));
+
+                        if (matchedMethod != null)
+                        {
+                            var target = ResolveTarget(Extract(a, "block"));
+                            HandleBlockCommand(target, matchedMethod);
+                            break;
+                        }
+
                         localFeedback.Add($"ERR|Acción desconocida: {act}");
+                        _ordersWithUnknownAction++;
                         break;
+                    }
                 }
             }
+
+            if (localFeedback.Count > 0 && localFeedback.All(f => f.StartsWith("NONE|")))
+                _ordersWithNoAction++;
+
+            if (localFeedback.Any(f => f.StartsWith("ERR|")))
+                _ordersWithExecutionError++;
 
             if (commands.Count > 0)
             {
@@ -282,6 +392,7 @@ namespace ClientPlugin
                 else
                 {
                     localFeedback.Add("ERR|No se pudo contactar con el bloque [AI_CTRL]");
+                    _ordersWithExecutionError++;
                 }
             }
 
@@ -302,7 +413,7 @@ namespace ClientPlugin
                 var targets = new List<IMyInventory>();
                 if (!dstBlockName.Equals("auto", StringComparison.OrdinalIgnoreCase))
                 {
-                    var specific = FindBlockInGrid(grid, dstBlockName);
+                    var specific = FindBlockByCodeOrName(grid, dstBlockName);
                     if (specific != null && specific.HasInventory)
                     {
                         var inv = specific.GetInventory(0) as IMyInventory;
@@ -328,7 +439,6 @@ namespace ClientPlugin
                     var item = playerInv.GetItemAt(i);
                     if (item == null) continue;
                     string sub = item.Value.Type.SubtypeId.ToString();
-                    // No guardar herramientas ni armas ni botellas equipadas
                     if (sub.Contains("Item") || sub.Contains("Bottle")) continue;
 
                     foreach (var dstInv in targets)
@@ -366,26 +476,28 @@ namespace ClientPlugin
                     if (remaining <= 0) break;
                     if (!b.HasInventory) continue;
 
-                    var srcInv = b.GetInventory(b.InventoryCount - 1) as IMyInventory;
-                    if (srcInv == null) continue;
-
-                    for (int i = srcInv.ItemCount - 1; i >= 0 && remaining > 0; i--)
+                    for (int invIdx = 0; invIdx < b.InventoryCount && remaining > 0; invIdx++)
                     {
-                        var it = srcInv.GetItemAt(i);
-                        if (it == null) continue;
-                        string sub = it.Value.Type.SubtypeId.ToString();
-                        if (!sub.Equals(itemSub, StringComparison.OrdinalIgnoreCase) &&
-                            sub.IndexOf(itemSub, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                        var srcInv = b.GetInventory(invIdx) as IMyInventory;
+                        if (srcInv == null) continue;
 
-                        MyFixedPoint toMove = it.Value.Amount < remaining ? it.Value.Amount : remaining;
-                        if (srcInv.TransferItemTo(playerInv, i, null, true, toMove))
+                        for (int i = srcInv.ItemCount - 1; i >= 0 && remaining > 0; i--)
                         {
-                            movedTotal += toMove;
-                            remaining -= toMove;
+                            var it = srcInv.GetItemAt(i);
+                            if (it == null) continue;
+                            string sub = it.Value.Type.SubtypeId.ToString();
+                            if (!sub.Equals(itemSub, StringComparison.OrdinalIgnoreCase) &&
+                                sub.IndexOf(itemSub, StringComparison.OrdinalIgnoreCase) < 0) continue;
+
+                            MyFixedPoint toMove = it.Value.Amount < remaining ? it.Value.Amount : remaining;
+                            if (srcInv.TransferItemTo(playerInv, i, null, true, toMove))
+                            {
+                                movedTotal += toMove;
+                                remaining -= toMove;
+                            }
                         }
                     }
                 }
-
                 return movedTotal > 0
                     ? $"OK|Transferidos {(double)movedTotal:0.##}x {itemSub} a tu inventario"
                     : $"ERR|No encontré '{itemSub}' en los contenedores de la nave";
@@ -403,7 +515,7 @@ namespace ClientPlugin
 
                 if (mode == "combat" || mode == "combate")
                 {
-                    if (b is IMyLargeTurretBase || b is IMySmallGatlingGun || b is IMySmallMissileLauncher || b is IMyReactor)
+                    if (b is IMyUserControllableGun || b is IMyReactor)
                     {
                         commands.Add($"INVOKE|{tb.CustomName}|TurnOn");
                         count++;
@@ -531,6 +643,11 @@ namespace ClientPlugin
             if (prop == "Color") return "color";
             if (prop == "Name") return "string";
             if (prop == "ChargeMode") return "enum";
+            if (prop == "ShowOnHUD" || prop == "ShowInTerminal" || prop == "ShowInInventory" ||
+                prop == "ShowInToolbarConfig" || prop == "OnOff" || prop == "RotorLock" ||
+                prop == "Stockpile" || prop == "AutoLock" || prop == "Depressurize" ||
+                prop == "GyroOverride" || prop == "RepeatMode")
+                return "bool";
             if (value.Equals("true", StringComparison.OrdinalIgnoreCase) || value.Equals("false", StringComparison.OrdinalIgnoreCase))
                 return "bool";
             return "float";
@@ -574,6 +691,12 @@ namespace ClientPlugin
                 _pendingLocalNotes.Clear();
                 combined.AddRange(entries);
 
+                if (_lastPb?.CubeGrid != null && !string.IsNullOrEmpty(_lastOrderText))
+                {
+                    RecordChatTurn(_lastPb.CubeGrid.EntityId, _lastOrderText,
+                        $"{_lastPlanJson} -> {string.Join(" | ", entries)}");
+                }
+
                 FormatAndShowResponse(combined);
             }
             catch (Exception ex) { Dbg("ERROR PollStateFromLastPb: " + ex); }
@@ -592,7 +715,7 @@ namespace ClientPlugin
                 var status = entry.Substring(0, idx);
                 var detail = entry.Substring(idx + 1).Trim();
 
-                if (status == "NONE")
+                if (status == "NONE" || status == "SAY")
                 {
                     ShowChat(detail);
                     return;
@@ -602,6 +725,15 @@ namespace ClientPlugin
             }
 
             if (oks.Count == 0 && errs.Count == 0) return;
+
+            if (errs.Count == 0)
+            {
+                string quick = oks.Count == 1
+                    ? $"Afirmativo, capitán. {oks[0]}."
+                    : $"Afirmativo, capitán: {string.Join("; ", oks.Take(4))}{(oks.Count > 4 ? $" y {oks.Count - 4} más" : "")}.";
+                ShowChat(quick);
+                return;
+            }
 
             var summaryParts = new List<string>();
             if (oks.Count > 0) summaryParts.Add("Completado: " + string.Join("; ", oks));
@@ -661,6 +793,16 @@ namespace ClientPlugin
             return "No tengo información sobre eso";
         }
 
+        private MyCubeBlock FindBlockByCodeOrName(MyCubeGrid grid, string codeOrName)
+        {
+            if (!string.IsNullOrWhiteSpace(codeOrName) && _blockCodeToId.TryGetValue(codeOrName, out long entityId))
+            {
+                foreach (var b in GetConstructBlocks(grid))
+                    if (b.EntityId == entityId) return b;
+            }
+            return FindBlockInGrid(grid, codeOrName);
+        }
+
         private MyCubeBlock FindBlockInGrid(MyCubeGrid grid, string name)
         {
             foreach (var b in GetConstructBlocks(grid))
@@ -695,7 +837,7 @@ namespace ClientPlugin
         private bool ValidateInvoke(MyCubeGrid grid, string blockName, string method, out string error)
         {
             error = null;
-            var block = FindBlockInGrid(grid, blockName);
+            var block = FindBlockByCodeOrName(grid, blockName);
             if (block == null)
             {
                 error = $"Bloque '{blockName}' no encontrado en '{grid.DisplayName}'";
@@ -759,6 +901,20 @@ namespace ClientPlugin
                 }
             }
             catch (Exception ex) { Dbg("ERROR ShowBlockList: " + ex); }
+        }
+
+        private static bool MatchesCategory(string[] orderTokens, params string[] roots)
+        {
+            foreach (var tok in orderTokens)
+            {
+                if (tok.Length < 3) continue;
+                foreach (var root in roots)
+                {
+                    if (tok.Contains(root) || root.Contains(tok)) return true;
+                    if (tok.Length >= 5 && root.Length >= 5 && Levenshtein(tok, root) <= 1) return true;
+                }
+            }
+            return false;
         }
     }
 }

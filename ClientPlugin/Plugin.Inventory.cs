@@ -23,6 +23,7 @@ namespace ClientPlugin
             ["MetalGrid"] = new[] { "rejilla", "rejillas", "metal", "grid", "rejilla metalica", "rejilla metálica" },
             ["LargeTube"] = new[] { "tubo", "tubos", "grande", "tubo grande" },
             ["SmallTube"] = new[] { "tubo", "tubos", "pequeño", "tubo pequeño" },
+
             ["Motor"] = new[] { "motor", "motores" },
             ["Display"] = new[] { "pantalla", "pantallas", "display", "monitor" },
             ["Computer"] = new[] { "computadora", "computadoras", "ordenador", "computer" },
@@ -419,7 +420,6 @@ namespace ClientPlugin
             return agg;
         }
 
-
         private static readonly Dictionary<string, string> BlueprintAliases = new(StringComparer.OrdinalIgnoreCase)
         {
             ["SteelPlate"] = "SteelPlate",
@@ -428,7 +428,11 @@ namespace ClientPlugin
             ["InteriorPlate"] = "InteriorPlate",
             ["MetalGrid"] = "MetalGrid",
             ["LargeTube"] = "LargeTube",
+            ["SteelPipeLarge"] = "LargeTube",
+            ["LargeSteelPipe"] = "LargeTube",
             ["SmallTube"] = "SmallTube",
+            ["SteelPipe"] = "SmallTube",
+            ["SteelTube"] = "SmallTube",
             ["Motor"] = "MotorComponent",
             ["MotorComponent"] = "MotorComponent",
             ["Display"] = "Display",
@@ -436,13 +440,19 @@ namespace ClientPlugin
             ["ComputerComponent"] = "ComputerComponent",
             ["SolarCell"] = "SolarCell",
             ["PowerCell"] = "PowerCell",
-            ["RadioCommunicationComponent"] = "RadioCommunicationComponent",
-            ["DetectorComponent"] = "DetectorComponent",
+            ["RadioCommunicationComponent"] = "RadioCommunication",
+            ["RadioCommunication"] = "RadioCommunication",
+            ["DetectorComponent"] = "Detector",
+            ["Detector"] = "Detector",
             ["Explosives"] = "ExplosivesComponent",
+            ["ExplosivesComponent"] = "ExplosivesComponent",
             ["MedicalComponent"] = "MedicalComponent",
             ["Reactor"] = "ReactorComponent",
+            ["ReactorComponent"] = "ReactorComponent",
             ["Thrust"] = "ThrustComponent",
-            ["GravityGeneratorComponent"] = "GravityGeneratorComponent",
+            ["ThrustComponent"] = "ThrustComponent",
+            ["GravityGeneratorComponent"] = "GravityGenerator",
+            ["GravityGenerator"] = "GravityGenerator",
             ["GatlingAmmo"] = "NATO_25x184mmMagazine",
             ["Missile200mm"] = "Missile200mm",
             ["AutocannonAmmo"] = "AutocannonClip",

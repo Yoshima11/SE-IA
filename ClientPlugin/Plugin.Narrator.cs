@@ -6,8 +6,18 @@ namespace ClientPlugin
 {
     public partial class Plugin
     {
-        private readonly List<(string role, string text)> _chatHistory = new();
+        private sealed class ConversationTurn
+        {
+            public DateTime TimestampUtc;
+            public string UserOrder;
+            public string AssistantSummary;
+            public string SpokenReply;
+        }
+
+        private readonly List<ConversationTurn> _chatHistory = new();
+        private long _chatHistoryGridId = 0;
         private const int MaxChatHistoryTurns = 6;
+        private static readonly TimeSpan ChatHistoryTtl = TimeSpan.FromMinutes(5);
 
         private const string NarratorSystemPrompt =
             "Eres la IA de a bordo de una nave espacial en Space Engineers, con personalidad calma, inteligente y ligeramente formal (estilo JARVIS / HAL 9000). " +
@@ -17,14 +27,75 @@ namespace ClientPlugin
             "Si hubo errores, explícalos brevemente y sugiere revisar el sistema afectado. " +
             "Si el capitán te hace una pregunta general o conversa contigo, responde usando el estado actual de la nave y el historial reciente.";
 
-        private void RecordChatTurn(string role, string text)
+        private void ClearChatHistory(string reason = null)
         {
-            if (string.IsNullOrWhiteSpace(text)) return;
             lock (_chatHistory)
             {
-                _chatHistory.Add((role, text.Trim()));
-                while (_chatHistory.Count > MaxChatHistoryTurns * 2)
+                if (_chatHistory.Count > 0 && !string.IsNullOrEmpty(reason))
+                    Dbg($"[memory] Historial limpiado ({reason})");
+                _chatHistory.Clear();
+            }
+        }
+
+        private void EnsureChatHistoryValid(long currentGridId)
+        {
+            lock (_chatHistory)
+            {
+                if (currentGridId != 0 && _chatHistoryGridId != 0 && currentGridId != _chatHistoryGridId)
+                    ClearChatHistory($"cambio de grilla {_chatHistoryGridId} -> {currentGridId}");
+
+                if (currentGridId != 0)
+                    _chatHistoryGridId = currentGridId;
+
+                if (_chatHistory.Count > 0)
+                {
+                    var cutoff = DateTime.UtcNow - ChatHistoryTtl;
+                    int removed = _chatHistory.RemoveAll(t => t.TimestampUtc < cutoff);
+                    if (removed > 0)
+                        Dbg($"[memory] Expirados {removed} turnos antiguos (>5 min)");
+                }
+            }
+        }
+
+        private void RecordChatTurn(long gridId, string userOrder, string assistantSummary, string spokenReply = null)
+        {
+            if (string.IsNullOrWhiteSpace(userOrder)) return;
+            EnsureChatHistoryValid(gridId);
+
+            string cleanSummary = (assistantSummary ?? "").Trim();
+            if (cleanSummary.Length > 260)
+                cleanSummary = cleanSummary.Substring(0, 260) + "...";
+
+            lock (_chatHistory)
+            {
+                _chatHistory.Add(new ConversationTurn
+                {
+                    TimestampUtc = DateTime.UtcNow,
+                    UserOrder = userOrder.Trim(),
+                    AssistantSummary = cleanSummary,
+                    SpokenReply = (spokenReply ?? cleanSummary).Trim()
+                });
+
+                while (_chatHistory.Count > MaxChatHistoryTurns)
                     _chatHistory.RemoveAt(0);
+            }
+        }
+
+        private string FormatChatHistoryBlock()
+        {
+            lock (_chatHistory)
+            {
+                if (_chatHistory.Count == 0) return "";
+                var sb = new StringBuilder();
+                sb.AppendLine("Recent conversation:");
+                foreach (var t in _chatHistory)
+                {
+                    sb.AppendLine($"- User: {t.UserOrder}");
+                    if (!string.IsNullOrEmpty(t.AssistantSummary))
+                        sb.AppendLine($"  Assistant: {t.AssistantSummary}");
+                }
+                sb.AppendLine();
+                return sb.ToString();
             }
         }
 
@@ -34,8 +105,12 @@ namespace ClientPlugin
             {
                 if (_chatHistory.Count == 0) return "";
                 var sb = new StringBuilder("Historial reciente:\n");
-                foreach (var (role, text) in _chatHistory)
-                    sb.AppendLine($"{role}: {text}");
+                foreach (var t in _chatHistory)
+                {
+                    sb.AppendLine($"Capitán: {t.UserOrder}");
+                    if (!string.IsNullOrEmpty(t.SpokenReply))
+                        sb.AppendLine($"IA: {t.SpokenReply}");
+                }
                 return sb.ToString();
             }
         }
@@ -62,8 +137,6 @@ namespace ClientPlugin
             if (string.IsNullOrWhiteSpace(reply) || reply.StartsWith("Error:", StringComparison.OrdinalIgnoreCase))
                 return $"Afirmativo, capitán. {rawResults.Replace("Completado: ", "").Replace(" | Errores: ", ". Atención: ")}.";
 
-            RecordChatTurn("Capitán", order);
-            RecordChatTurn("IA", reply);
             return reply;
         }
 
@@ -82,8 +155,7 @@ namespace ClientPlugin
             if (string.IsNullOrWhiteSpace(reply) || reply.StartsWith("Error:", StringComparison.OrdinalIgnoreCase))
                 return "Sistemas operativos, capitán, aunque mis módulos de comunicación presentan interferencias.";
 
-            RecordChatTurn("Capitán", userMessage);
-            RecordChatTurn("IA", reply);
+            RecordChatTurn(_chatHistoryGridId, userMessage, $"CHAT: {reply}", reply);
             return reply;
         }
     }

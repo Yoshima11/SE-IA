@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 
 namespace ClientPlugin
 {
@@ -91,16 +92,15 @@ namespace ClientPlugin
         }
 
         // ====================================================================
-        // Property name normalization (Spanish/English -> API property)
+        // Property name normalization + auto resolution
         // ====================================================================
 
         private static string NormalizePropertyName(string prop)
         {
-            var p = (prop ?? "").ToLowerInvariant().Trim();
+            if (string.IsNullOrWhiteSpace(prop)) return prop;
+            var p = prop.ToLowerInvariant().Trim();
 
-            // ----------------------------------------------------------------
-            // IMyTerminalBlock (ALL blocks)
-            // ----------------------------------------------------------------
+            // IMyTerminalBlock
             if (p == "name" || p == "nombre" || p == "rename" || p == "renombrar" ||
                 p == "customname" || p == "cambiarnombre" || p == "cambiar nombre")
                 return "Name";
@@ -125,17 +125,13 @@ namespace ClientPlugin
                 p == "show_in_toolbar_config")
                 return "ShowInToolbarConfig";
 
-            // ----------------------------------------------------------------
-            // IMyFunctionalBlock (most blocks)
-            // ----------------------------------------------------------------
+            // IMyFunctionalBlock
             if (p == "on" || p == "off" || p == "enabled" || p == "power" || p == "active" ||
                 p == "state" || p == "is on" || p == "is enabled" || p == "onoff" ||
                 p == "encendido" || p == "apagado" || p == "encender" || p == "apagar")
                 return "OnOff";
 
-            // ----------------------------------------------------------------
             // IMyLightingBlock / IMyReflectorLight
-            // ----------------------------------------------------------------
             if (p == "intensity" || p == "brightness" || p == "luminosity" ||
                 p == "lightintensity" || p == "brillo" || p == "intensidad")
                 return "Intensity";
@@ -171,34 +167,26 @@ namespace ClientPlugin
                 p == "offset" || p == "fase")
                 return "BlinkOffset";
 
-            // ----------------------------------------------------------------
             // IMyThrust
-            // ----------------------------------------------------------------
             if (p == "thrust" || p == "thrustoverride" || p == "thrustoverridepercentage" ||
                 p == "override" || p == "thrustpower" || p == "empuje" ||
                 p == "potencia" || p == "potencia de empuje")
                 return "ThrustOverridePercentage";
 
-            // ----------------------------------------------------------------
             // IMyGyro
-            // ----------------------------------------------------------------
             if (p == "pitch" || p == "cabeceo") return "Pitch";
             if (p == "yaw" || p == "guiñada" || p == "guinada") return "Yaw";
             if (p == "roll" || p == "alabeo") return "Roll";
             if (p == "gyrooverride" || p == "overridegyro" || p == "gyro override")
                 return "GyroOverride";
 
-            // ----------------------------------------------------------------
             // IMyPistonBase
-            // ----------------------------------------------------------------
             if (p == "velocity" || p == "speed" || p == "velocidad" || p == "pistonspeed")
                 return "Velocity";
             if (p == "maxvelocity" || p == "maxspeed" || p == "velocidadmaxima" || p == "velocidad máxima")
                 return "MaxVelocity";
 
-            // ----------------------------------------------------------------
             // IMyMotorStator (Rotor)
-            // ----------------------------------------------------------------
             if (p == "angle" || p == "angulo" || p == "ángulo" || p == "rotorangle")
                 return "Angle";
             if (p == "rotorlock" || p == "bloquearotor" || p == "lockrotor" || p == "rotor lock")
@@ -212,9 +200,7 @@ namespace ClientPlugin
             if (p == "rotorspeed" || p == "velocidadrotor" || p == "hingespeed" || p == "velocidadbisagra")
                 return "Velocity";
 
-            // ----------------------------------------------------------------
             // IMyDoor
-            // ----------------------------------------------------------------
             if (p == "open" || p == "abierta" || p == "abierto" || p == "isopen")
                 return "Open";
             if (p == "openratio" || p == "ratioapertura" || p == "open ratio")
@@ -222,17 +208,13 @@ namespace ClientPlugin
             if (p == "doorstatus" || p == "estadopuerta")
                 return "Status";
 
-            // ----------------------------------------------------------------
             // IMyShipConnector
-            // ----------------------------------------------------------------
             if (p == "isconnected" || p == "conectado" || p == "connected")
                 return "IsConnected";
             if (p == "connectorstatus" || p == "estadoconector")
                 return "Status";
 
-            // ----------------------------------------------------------------
             // IMyLandingGear
-            // ----------------------------------------------------------------
             if (p == "autolock" || p == "bloqueoautomatico" || p == "auto lock")
                 return "AutoLock";
             if (p == "islocked" || p == "bloqueado" || p == "locked")
@@ -240,17 +222,13 @@ namespace ClientPlugin
             if (p == "lockmode" || p == "modobloqueo" || p == "lock mode")
                 return "LockMode";
 
-            // ----------------------------------------------------------------
             // IMyGasTank
-            // ----------------------------------------------------------------
             if (p == "filledratio" || p == "nivel" || p == "llenado" || p == "filled ratio")
                 return "FilledRatio";
             if (p == "stockpile" || p == "reserva")
                 return "Stockpile";
 
-            // ----------------------------------------------------------------
-            // IMyProductionBlock (Refinery / Assembler)
-            // ----------------------------------------------------------------
+            // IMyProductionBlock
             if (p == "isproducing" || p == "produciendo" || p == "producing")
                 return "IsProducing";
             if (p == "isqueueempty" || p == "colavacia" || p == "queueempty")
@@ -259,9 +237,7 @@ namespace ClientPlugin
                 p == "usarconveyor" || p == "conveyor")
                 return "UseConveyorSystem";
 
-            // ----------------------------------------------------------------
             // IMyBatteryBlock
-            // ----------------------------------------------------------------
             if (p == "charge" || p == "storedpower" || p == "currentstoredpower" ||
                 p == "battery" || p == "energy" || p == "energia" || p == "energía" ||
                 p == "powerstored" || p == "carga" || p == "almacenada")
@@ -280,17 +256,13 @@ namespace ClientPlugin
             if (p == "chargeoutput" || p == "output" || p == "salida")
                 return "CurrentOutput";
 
-            // ----------------------------------------------------------------
-            // IMyPowerProducer (Reactor, SolarPanel, WindTurbine, H2Engine)
-            // ----------------------------------------------------------------
+            // IMyPowerProducer
             if (p == "currentoutput" || p == "salidaactual" || p == "outputpower")
                 return "CurrentOutput";
             if (p == "maxoutput" || p == "salidamaxima" || p == "maxpoweroutput")
                 return "MaxOutput";
 
-            // ----------------------------------------------------------------
             // LCD / TextPanel / ButtonPanel
-            // ----------------------------------------------------------------
             if (p == "fontsize" || p == "tamañofuente" || p == "tamaño de fuente" ||
                 p == "tamaño fuente" || p == "font size")
                 return "FontSize";
@@ -321,12 +293,47 @@ namespace ClientPlugin
                 p == "intervalo de imagen" || p == "change interval")
                 return "ChangeIntervalSlider";
 
-            if (p == "backgroundcolor" || p == "colorfondo") return "BackgroundColor";
+            if (p == "backgroundcolor") return "BackgroundColor";
 
-            // ----------------------------------------------------------------
-            // Fallback: return original
-            // ----------------------------------------------------------------
-            return prop;
+            if (p == "range" || p == "rango")
+                return "Range";
+
+            // Resolución automática (prefijos como "Rad"/"Int"/"Vel" y typos por Levenshtein)
+            return ResolvePropertyAuto(prop.Trim());
+        }
+
+        private static string ResolvePropertyAuto(string rawProp)
+        {
+            if (string.IsNullOrWhiteSpace(rawProp)) return rawProp;
+
+            // 1. Coincidencia exacta (case-insensitive)
+            foreach (var known in KnownTerminalProperties)
+                if (known.Equals(rawProp, StringComparison.OrdinalIgnoreCase))
+                    return known;
+
+            // 2. Coincidencia por prefijo (ej. "Rad" -> "Radius", "Int" -> "Intensity", "Vel" -> "Velocity")
+            if (rawProp.Length >= 3)
+            {
+                var prefixMatches = KnownTerminalProperties
+                    .Where(k => k.StartsWith(rawProp, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+                if (prefixMatches.Count == 1)
+                    return prefixMatches[0];
+            }
+
+            // 3. Coincidencia difusa por Levenshtein (errores de tipeo del LLM)
+            string best = rawProp;
+            int bestDist = int.MaxValue;
+            foreach (var known in KnownTerminalProperties)
+            {
+                int dist = Levenshtein(rawProp.ToLowerInvariant(), known.ToLowerInvariant());
+                if (dist < bestDist && dist <= 2)
+                {
+                    bestDist = dist;
+                    best = known;
+                }
+            }
+            return best;
         }
 
         // ====================================================================
@@ -338,10 +345,8 @@ namespace ClientPlugin
             if (string.IsNullOrEmpty(value)) return value;
             var v = value.Trim().ToLowerInvariant();
 
-            // Nombres
             if (ColorMap.TryGetValue(v, out var mapped)) return mapped;
 
-            // Hex #RRGGBB o #RGB
             if (v.StartsWith("#"))
             {
                 var hex = v.Substring(1);
@@ -356,7 +361,6 @@ namespace ClientPlugin
                 }
             }
 
-            // rgb(r,g,b) con 0-255
             if (v.StartsWith("rgb(") && v.EndsWith(")"))
             {
                 var inner = v.Substring(4, v.Length - 5).Split(',');
@@ -373,7 +377,7 @@ namespace ClientPlugin
         }
 
         // ====================================================================
-        // Property clamping
+        // Property clamping (delegado al PB mediante GetMinimum/GetMaximum reales)
         // ====================================================================
 
         private static string ClampPropertyValue(string prop, string value)
@@ -382,37 +386,10 @@ namespace ClientPlugin
                 System.Globalization.CultureInfo.InvariantCulture, out var v))
                 return value;
 
-            float min = -10f, max = 10f;
-            switch (prop)
-            {
-                // Lights
-                case "Radius":                   max = 160f; break;
-                case "Intensity":                max = 10f;  break;
-                case "Falloff":                  max = 1f;   break;
-                case "BlinkIntervalSeconds":     max = 30f;  break;
-                case "BlinkLength":              max = 1f;   break;
-                case "BlinkOffset":              max = 1f;   break;
+            // Normaliza porcentajes si el LLM envía 0..100 en lugar de 0..1 para empuje
+            if (prop == "ThrustOverridePercentage" && v > 1f && v <= 100f)
+                v /= 100f;
 
-                // Thrust
-                case "ThrustOverridePercentage": max = 1f;   break;
-
-                // Piston
-                case "Velocity":                 min = -10f; max = 10f;  break;
-                case "MaxVelocity":              min = 0f;   max = 10f;  break;
-
-                // Rotor
-                case "Angle":                    min = -360f; max = 360f; break;
-                case "LowerLimitDeg":            min = -360f; max = 360f; break;
-                case "UpperLimitDeg":            min = -360f; max = 360f; break;
-
-                // Gyro
-                case "Pitch":                    min = -1f;  max = 1f; break;
-                case "Yaw":                      min = -1f;  max = 1f; break;
-                case "Roll":                     min = -1f;  max = 1f; break;
-            }
-
-            if (v < min) v = min;
-            if (v > max) v = max;
             return v.ToString(System.Globalization.CultureInfo.InvariantCulture);
         }
 
@@ -463,6 +440,53 @@ namespace ClientPlugin
                 case "LIST_BLOCKS":     return "LIST_BLOCKS";
                 default:                return null;
             }
+        }
+
+        private static List<string> ExtractStringArray(string json, string key)
+        {
+            var result = new List<string>();
+            if (string.IsNullOrEmpty(json)) return result;
+
+            var idx = json.IndexOf($"\"{key}\"", StringComparison.Ordinal);
+            if (idx < 0) return result;
+            var colon = json.IndexOf(':', idx);
+            if (colon < 0) return result;
+
+            int start = colon + 1;
+            while (start < json.Length && json[start] == ' ') start++;
+            if (start >= json.Length) return result;
+
+            if (json[start] != '[')
+            {
+                var single = Extract(json, key);
+                if (!string.IsNullOrEmpty(single) && single != "0")
+                    result.Add(single);
+                return result;
+            }
+
+            int pos = start + 1;
+            while (pos < json.Length && json[pos] != ']')
+            {
+                while (pos < json.Length && json[pos] != '"' && json[pos] != ']') pos++;
+                if (pos >= json.Length || json[pos] == ']') break;
+
+                pos++;
+                int end = pos;
+                while (end < json.Length && json[end] != '"')
+                {
+                    if (json[end] == '\\' && end + 1 < json.Length) end++;
+                    end++;
+                }
+
+                if (end > pos)
+                {
+                    var val = json.Substring(pos, end - pos).Replace("\\\"", "\"").Replace("\\\\", "\\");
+                    if (!string.IsNullOrWhiteSpace(val))
+                        result.Add(val);
+                }
+                pos = end + 1;
+            }
+            return result;
         }
     }
 }

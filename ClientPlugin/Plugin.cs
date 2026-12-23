@@ -1,5 +1,4 @@
-﻿
-using System;
+﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
@@ -32,7 +31,6 @@ namespace ClientPlugin
         private bool _ready;
         private const string PbName = "[AI_CTRL]";
         private const float SuitAntennaRange = 200f;
-        private const int MaxBlocksInContext = 500;
         private const int MaxBatchSize = 50;
 
         private class Order { public string Text; public string TargetGrid; }
@@ -120,8 +118,18 @@ namespace ClientPlugin
                 {
                     var text = ord.Text;
                     var targetGrid = ord.TargetGrid;
+
+                    string lowerTrim = text.Trim().ToLowerInvariant();
+                    if (lowerTrim == "nueva charla" || lowerTrim == "olvida todo" || lowerTrim == "limpiar memoria" || lowerTrim == "reset")
+                    {
+                        ClearChatHistory("comando manual");
+                        ShowChat("Memoria de conversación reiniciada.");
+                        return;
+                    }
+
                     var (pb, grid) = FindTarget(targetGrid);
                     string gridName = grid?.DisplayName;
+                    long gridId = grid?.EntityId ?? 0;
 
                     _lastOrderText = text;
                     _lastShipSummary = grid != null ? BuildFullShipReport(grid) : "";
@@ -133,6 +141,7 @@ namespace ClientPlugin
                         if (localAnswer != null)
                         {
                             Dbg($"[planner] respuesta local: {localAnswer}");
+                            RecordChatTurn(gridId, text, $"SAY: {localAnswer}");
                             _outputQueue.Enqueue((localAnswer, gridName));
                             answeredLocally = true;
                         }
@@ -147,7 +156,10 @@ namespace ClientPlugin
                         {
                             try
                             {
-                                string planJson = PlanActions(text, blocksList);
+                                string planJson = PlanActions(text, blocksList, gridId);
+                                _lastPlanJson = planJson;
+                                _ordersWithValidJson++;
+                                DetectHallucination(planJson);
                                 Dbg($"[planner] {planJson}");
                                 _planQueue.Enqueue((planJson, text, gridName));
                             }
@@ -167,8 +179,15 @@ namespace ClientPlugin
                     }
 
                     var immediateResults = ExecutePlan(plan.planJson, grid, out bool sentToPb);
+                    _lastExecutionResult = string.Join(" | ", immediateResults);
+                    string summary = immediateResults.Count > 0
+                        ? $"{plan.planJson} -> {_lastExecutionResult}"
+                        : plan.planJson;
+                    RecordChatTurn(grid.EntityId, plan.orderText, summary);
+                    LogOrderSummary();
                     if (!sentToPb && immediateResults.Count > 0)
                         FormatAndShowResponse(immediateResults);
+                    if (!sentToPb) RecordChatTurn(grid.EntityId, plan.orderText, summary);
                 }
 
                 while (_outputQueue.TryDequeue(out var result))

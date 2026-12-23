@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Sandbox.Game;
 using Sandbox.Game.Entities;
 using Sandbox.Game.World;
@@ -39,9 +40,21 @@ namespace ClientPlugin
             return OrderKind.Chat;
         }
 
+        private double GetDistanceToPlayer(VRage.Game.ModAPI.Ingame.IMyCubeGrid grid, Sandbox.ModAPI.Ingame.IMyProgrammableBlock pb = null)
+        {
+            var player = MySession.Static?.LocalHumanPlayer?.Character;
+            if (player == null) return 0;
+            var pos = player.WorldMatrix.Translation;
+            double dGrid = grid != null ? Vector3D.Distance(pos, grid.WorldMatrix.Translation) : double.MaxValue;
+            double dPb = pb != null ? Vector3D.Distance(pos, pb.WorldMatrix.Translation) : double.MaxValue;
+            return Math.Min(dGrid, dPb);
+        }
+
         private (Sandbox.ModAPI.Ingame.IMyProgrammableBlock pb, MyCubeGrid grid) FindTarget(string targetGrid, bool silent = false)
         {
             var candidates = new List<(Sandbox.ModAPI.Ingame.IMyProgrammableBlock pb, MyCubeGrid grid)>();
+            var seenPbIds = new HashSet<long>();
+
             try
             {
                 foreach (var entity in MyEntities.GetEntities())
@@ -51,8 +64,13 @@ namespace ClientPlugin
                         foreach (var block in GetConstructBlocks(grid))
                         {
                             if (block is Sandbox.ModAPI.Ingame.IMyProgrammableBlock pb &&
-                                (pb.CustomName ?? "").IndexOf(PbName, StringComparison.OrdinalIgnoreCase) >= 0)
-                                candidates.Add((pb, grid));
+                                (pb.CustomName ?? "").IndexOf(PbName, StringComparison.OrdinalIgnoreCase) >= 0 &&
+                                seenPbIds.Add(pb.EntityId))
+                            {
+                                // Usar siempre la grilla física propia del PB como grilla principal del constructo
+                                var mainGrid = (pb.CubeGrid as MyCubeGrid) ?? grid;
+                                candidates.Add((pb, mainGrid));
+                            }
                         }
                     }
                 }
@@ -61,37 +79,59 @@ namespace ClientPlugin
 
             if (candidates.Count == 0) { if (!silent) Dbg("FindTarget: ningún PB con " + PbName); return (null, null); }
 
+            var controlled = MySession.Static?.LocalHumanPlayer?.Controller?.ControlledEntity?.Entity as MyCubeGrid;
+
             if (!string.IsNullOrEmpty(targetGrid))
             {
-                var grid = ResolveGrid(targetGrid);
-                if (grid == null) { if (!silent) Dbg($"FindTarget: grid '{targetGrid}' no resuelta"); return (null, null); }
-                foreach (var c in candidates)
-                    if (c.grid == grid) return c;
-                if (!silent) Dbg($"FindTarget: grid '{grid.DisplayName}' no tiene PB");
+                var q = Normalize(targetGrid);
+                var matching = candidates
+                    .Where(c => Normalize(c.grid.DisplayName) == q || Normalize(c.grid.DisplayName).Contains(q))
+                    .OrderBy(c => c.grid == controlled ? -1.0 : GetDistanceToPlayer(c.grid, c.pb))
+                    .ToList();
+
+                if (matching.Count > 0) return matching[0];
+
+                var resolved = ResolveGrid(targetGrid);
+                if (resolved != null)
+                {
+                    var byResolved = candidates
+                        .Where(c => c.grid == resolved || Normalize(c.grid.DisplayName) == Normalize(resolved.DisplayName))
+                        .OrderBy(c => GetDistanceToPlayer(c.grid, c.pb))
+                        .FirstOrDefault();
+                    if (byResolved.pb != null) return byResolved;
+                }
+
+                if (!silent) Dbg($"FindTarget: grid '{targetGrid}' no encontrada con PB");
                 return (null, null);
             }
 
-            var controlled = MySession.Static?.LocalHumanPlayer?.Controller?.ControlledEntity?.Entity as MyCubeGrid;
             if (controlled != null)
-                foreach (var c in candidates)
-                    if (c.grid == controlled) { if (!silent) Dbg($"FindTarget: auto -> pilotada '{c.grid.DisplayName}'"); return c; }
-
-            var player = MySession.Static?.LocalHumanPlayer?.Character;
-            if (player != null)
             {
-                var pos = player.WorldMatrix.Translation;
-                (Sandbox.ModAPI.Ingame.IMyProgrammableBlock pb, MyCubeGrid grid) nearest = (null, null);
-                double best = double.MaxValue;
+                var ctrlGroup = MyCubeGridGroups.Static?.Mechanical?.GetGroup(controlled);
                 foreach (var c in candidates)
                 {
-                    double d = Vector3D.Distance(pos, c.grid.WorldMatrix.Translation);
-                    if (d <= SuitAntennaRange && d < best) { best = d; nearest = c; }
+                    if (c.grid == controlled || (ctrlGroup != null && ctrlGroup.Nodes.Any(n => n.NodeData == c.grid)))
+                    {
+                        if (!silent) Dbg($"FindTarget: auto -> pilotada '{c.grid.DisplayName}'");
+                        return c;
+                    }
                 }
-                if (nearest.pb != null) { if (!silent) Dbg($"FindTarget: auto -> PB más cercano ({best:0} m)"); return nearest; }
             }
 
-            if (!silent) Dbg($"FindTarget: auto -> primero '{candidates[0].grid.DisplayName}'");
-            return candidates[0];
+            var orderedByDist = candidates
+                .Select(c => (c.pb, c.grid, dist: GetDistanceToPlayer(c.grid, c.pb)))
+                .OrderBy(x => x.dist)
+                .ToList();
+
+            var nearest = orderedByDist[0];
+            if (nearest.dist <= SuitAntennaRange)
+            {
+                if (!silent) Dbg($"FindTarget: auto -> PB más cercano '{nearest.grid.DisplayName}' ({nearest.dist:0} m)");
+                return (nearest.pb, nearest.grid);
+            }
+
+            if (!silent) Dbg($"FindTarget: PB más cercano '{nearest.grid.DisplayName}' está fuera de rango ({nearest.dist:0} m)");
+            return (nearest.pb, nearest.grid);
         }
 
         private static bool IsProtectedPb(MyCubeBlock block)
@@ -113,29 +153,24 @@ namespace ClientPlugin
             if (string.IsNullOrWhiteSpace(query)) return null;
             var q = Normalize(query);
 
-            MyCubeGrid best = null;
-            int bestLen = 0;
-            int matches = 0;
+            var exactMatches = new List<MyCubeGrid>();
+            var partialMatches = new List<MyCubeGrid>();
 
             foreach (var entity in MyEntities.GetEntities())
             {
                 if (entity is MyCubeGrid grid)
                 {
                     var name = Normalize(grid.DisplayName);
-                    if (name == q) return grid;
-                    if (name.Contains(q))
-                    {
-                        matches++;
-                        if (q.Length > bestLen) { best = grid; bestLen = q.Length; }
-                    }
+                    if (name == q) exactMatches.Add(grid);
+                    else if (name.Contains(q)) partialMatches.Add(grid);
                 }
             }
 
-            if (best != null)
-            {
-                if (matches > 1) Dbg($"ResolveGrid: '{query}' coincide con {matches} grids, uso '{best.DisplayName}'");
-                return best;
-            }
+            if (exactMatches.Count > 0)
+                return exactMatches.OrderBy(g => GetDistanceToPlayer(g)).First();
+
+            if (partialMatches.Count > 0)
+                return partialMatches.OrderBy(g => GetDistanceToPlayer(g)).First();
 
             MyCubeGrid fuzzy = null;
             int bestDist = int.MaxValue;
@@ -174,9 +209,8 @@ namespace ClientPlugin
         {
             try
             {
-                var player = MySession.Static?.LocalHumanPlayer?.Character;
-                if (player == null) return true;
-                double d = Vector3D.Distance(player.WorldMatrix.Translation, grid.WorldMatrix.Translation);
+                var myGrid = grid as MyCubeGrid;
+                double d = GetDistanceToPlayer(myGrid);
                 if (d > SuitAntennaRange)
                 {
                     if (!silent)

@@ -1,7 +1,7 @@
+using System;
 using System.Collections.Generic;
 using System.IO;
-using System;
-using Sandbox.Game;
+using System.Text;
 using Sandbox.ModAPI;
 using VRage.Utils;
 
@@ -16,90 +16,28 @@ namespace ClientPlugin
             ["Trigger"]        = "IMyTimerBlock",
             ["Connect"]        = "IMyShipConnector",
             ["Disconnect"]     = "IMyShipConnector",
+            ["SwitchLock"]     = "IMyTerminalBlock",
             ["OpenDoor"]       = "IMyDoor",
             ["CloseDoor"]      = "IMyDoor",
             ["Open"]           = "IMyDoor",
             ["Close"]          = "IMyDoor",
             ["Extend"]         = "IMyPistonBase",
             ["Retract"]        = "IMyPistonBase",
-            ["Reverse"]        = "IMyPistonBase",
+            ["Reverse"]        = "IMyTerminalBlock",
             ["Attach"]         = "IMyMotorStator",
             ["Detach"]         = "IMyMotorStator",
             ["Lock"]           = "IMyLandingGear",
             ["Unlock"]         = "IMyLandingGear",
+            ["Jump"]           = "IMyJumpDrive",
+            ["ShootOnce"]      = "IMyUserControllableGun",
+            ["Shoot"]          = "IMyUserControllableGun",
+            ["StopShoot"]      = "IMyUserControllableGun",
             ["Toggle"]         = "IMyFunctionalBlock",
             ["TurnOn"]         = "IMyFunctionalBlock",
             ["TurnOff"]        = "IMyFunctionalBlock",
             ["Enable"]         = "IMyFunctionalBlock",
             ["Disable"]        = "IMyFunctionalBlock",
         };
-
-        private const string SystemPrompt =
-            "You are the AI controller in Space Engineers. Respond with ONLY JSON, no text, no markdown.\n" +
-            "When a 'Blocks:' list is shown, use the EXACT block names from it. Never invent names.\n" +
-            "For multi-block actions, emit ONE JSON per block (newline-separated). Same action+method for all.\n" +
-            "Available actions:\n" +
-            "{\"action\":\"THRUST\",\"axis\":\"forward|backward|left|right|up|down\",\"value\":0.0-1.0}\n" +
-            "{\"action\":\"GYRO\",\"pitch\":-1.0,\"yaw\":-1.0,\"roll\":-1.0}\n" +
-            "{\"action\":\"STOP\"}\n" +
-            "{\"action\":\"LIGHTS\",\"on\":true|false}\n" +
-            "{\"action\":\"INVOKE\",\"block\":\"<name>\",\"method\":\"TurnOn|TurnOff|Toggle|StartCountdown|StopCountdown|Connect|Disconnect|Lock|Unlock|OpenDoor|CloseDoor|Extend|Retract|Attach|Detach\"}\n" +
-            "{\"action\":\"SET_PROPERTY\",\"block\":\"<name>\",\"property\":\"<id>\",\"type\":\"bool|float|color|enum|string\",\"value\":\"<v>\"}\n" +
-            "{\"action\":\"GET_PROPERTY\",\"block\":\"<name>\",\"property\":\"<id>\"}\n" +
-            "{\"action\":\"LIST_PROPERTIES\",\"block\":\"<name>\"}\n" +
-            "{\"action\":\"LIST_BLOCKS\"}\n" +
-            "{\"action\":\"NONE\"}\n" +
-            "Properties:\n" +
-            "ALL blocks: ShowOnHUD, ShowInTerminal, ShowInInventory, ShowInToolbarConfig (bool); Name (string)\n" +
-            "Functional: OnOff (bool) — prefer INVOKE TurnOn/TurnOff\n" +
-            "Lights: Color (color), Intensity (0-10), Falloff (0-1), Radius (0-160), BlinkIntervalSeconds (0-30), BlinkLength (0-1)\n" +
-            "Thruster: ThrustOverridePercentage (0-1)\n" +
-            "Battery: ChargeMode (enum: Auto|Recharge|Discharge); CurrentStoredPower (read-only, use GET_PROPERTY)\n" +
-            "Gyro: Pitch, Yaw, Roll (-1..1), GyroOverride (bool)\n" +
-            "Mappings: 'radio'/'distancia'/'alumbrado'/'alcance' → Radius. 'brillo' → Intensity. 'al máximo' Radius → 160, Intensity → 10. 'quitar parpadeo' → BlinkIntervalSeconds=0. 'mostrar en HUD/inventario/terminal/barra' → SET_PROPERTY Show*=true (NOT TurnOn). 'cambiar nombre'/'renombrar' → SET_PROPERTY Name (string). 'qué bloques hay'/'cuáles encendidos' → LIST_BLOCKS (not GET_PROPERTY).\n" +
-            "Color format: 'r,g,b' 0.0-1.0 (red='1,0,0', white='1,1,1', yellow='1,1,0', black='0,0,0').\n" +
-            "Examples:\n" +
-            "User: gira a la derecha\n" +
-            "Assistant: {\"action\":\"GYRO\",\"pitch\":0.0,\"yaw\":-1.0,\"roll\":0.0}\n" +
-            "User: sube\n" +
-            "Assistant: {\"action\":\"THRUST\",\"axis\":\"up\",\"value\":0.5}\n" +
-            "User: detente\n" +
-            "Assistant: {\"action\":\"STOP\"}\n" +
-            "User: hola\n" +
-            "Assistant: {\"action\":\"NONE\"}\n" +
-            "User: que bloques hay?\n" +
-            "Assistant: {\"action\":\"LIST_BLOCKS\"}\n" +
-            "Grid: 'Base'\nBlocks:\n- Spotlight\n- Interior Light\n" +
-            "User: enciende las luces\n" +
-            "Assistant: {\"action\":\"INVOKE\",\"block\":\"Spotlight\",\"method\":\"TurnOn\"}\n" +
-            "{\"action\":\"INVOKE\",\"block\":\"Interior Light\",\"method\":\"TurnOn\"}\n" +
-            "Grid: 'Base'\nBlocks:\n- Gatling Turret\n- Rocket Turret Type II\n" +
-            "User: enciende la torreta de misiles\n" +
-            "Assistant: {\"action\":\"INVOKE\",\"block\":\"Rocket Turret Type II\",\"method\":\"TurnOn\"}\n" +
-            "User: enciende la torreta gatling\n" +
-            "Assistant: {\"action\":\"INVOKE\",\"block\":\"Gatling Turret\",\"method\":\"TurnOn\"}\n" +
-            "User: está encendido el foco?\n" +
-            "Assistant: {\"action\":\"GET_PROPERTY\",\"block\":\"Spotlight\",\"property\":\"OnOff\"}\n" +
-            "User: pon el foco en rojo\n" +
-            "Assistant: {\"action\":\"SET_PROPERTY\",\"block\":\"Spotlight\",\"property\":\"Color\",\"type\":\"color\",\"value\":\"1,0,0\"}\n" +
-            "User: sube la intensidad del foco a 6\n" +
-            "Assistant: {\"action\":\"SET_PROPERTY\",\"block\":\"Spotlight\",\"property\":\"Intensity\",\"type\":\"float\",\"value\":\"6\"}\n" +
-            "User: aumenta el radio del foco al máximo\n" +
-            "Assistant: {\"action\":\"SET_PROPERTY\",\"block\":\"Spotlight\",\"property\":\"Radius\",\"type\":\"float\",\"value\":\"160\"}\n" +
-            "User: quita el parpadeo del foco\n" +
-            "Assistant: {\"action\":\"SET_PROPERTY\",\"block\":\"Spotlight\",\"property\":\"BlinkIntervalSeconds\",\"type\":\"float\",\"value\":\"0\"}\n" +
-            "User: pon la batería en modo recarga\n" +
-            "Assistant: {\"action\":\"SET_PROPERTY\",\"block\":\"Battery\",\"property\":\"ChargeMode\",\"type\":\"enum\",\"value\":\"Recharge\"}\n" +
-            "User: cuanta carga tiene la batería?\n" +
-            "Assistant: {\"action\":\"GET_PROPERTY\",\"block\":\"Battery\",\"property\":\"CurrentStoredPower\"}\n" +
-            "User: pon el propulsor al 50%\n" +
-            "Assistant: {\"action\":\"SET_PROPERTY\",\"block\":\"Atmospheric Thruster\",\"property\":\"ThrustOverridePercentage\",\"type\":\"float\",\"value\":\"0.5\"}\n" +
-            "User: muestra la batería en el hud\n" +
-            "Assistant: {\"action\":\"SET_PROPERTY\",\"block\":\"Battery\",\"property\":\"ShowOnHUD\",\"type\":\"bool\",\"value\":\"true\"}\n" +
-            "User: oculta el foco del inventario\n" +
-            "Assistant: {\"action\":\"SET_PROPERTY\",\"block\":\"Spotlight\",\"property\":\"ShowInInventory\",\"type\":\"bool\",\"value\":\"false\"}\n" +
-            "User: cambia el nombre del foco a Foco Principal\n" +
-            "Assistant: {\"action\":\"SET_PROPERTY\",\"block\":\"Spotlight\",\"property\":\"Name\",\"type\":\"string\",\"value\":\"Foco Principal\"}";
 
         private static readonly HashSet<string> StopWords = new()
         {
@@ -142,9 +80,6 @@ namespace ClientPlugin
             ["rosado"] = "1,0.75,0.8",
             ["rosa"] = "1,0.75,0.8",
             ["celeste"] = "0.5,0.75,1",
-            ["violeta"] = "0.5,0,0.5",
-            ["morado"] = "0.5,0,0.5",
-            ["naranja"] = "1,0.5,0",
             ["marron"] = "0.6,0.4,0.2",
             ["marrón"] = "0.6,0.4,0.2",
         };

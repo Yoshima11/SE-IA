@@ -1,4 +1,3 @@
-private string _last = "";
 private readonly StringBuilder _batchOut = new StringBuilder();
 private readonly System.Globalization.CultureInfo _inv = System.Globalization.CultureInfo.InvariantCulture;
 
@@ -12,9 +11,7 @@ public void Main(string argument, UpdateType updateSource)
     string data = Me.CustomData;
     if (string.IsNullOrEmpty(data)) return;
     if (data.StartsWith("RES|") || data.StartsWith("STATE|")) return;
-    if (data == _last) return;
 
-    _last = data;
     Me.CustomData = "";
     _batchOut.Clear();
 
@@ -46,53 +43,81 @@ private void ProcessCommand(string data)
 
     switch (p[0])
     {
-        case "STOP":        HandleStop(); break;
-        case "LIGHTS":      HandleLights(p); break;
-        case "THRUST":      HandleThrust(p); break;
-        case "GYRO":        HandleGyro(p); break;
-        case "ACTIVATE":    HandleActivate(p); break;
-        case "INVOKE":      HandleInvoke(p); break;
-        case "SET_PROP":    HandleSetProperty(p); break;
-        case "GET_PROP":    HandleGetProperty(p); break;
-        case "LIST_PROPS":  HandleListProps(p); break;
-        case "PRODUCE":     HandleProduce(p, false); break;
-        case "DISASSEMBLE": HandleProduce(p, true); break;
-        case "CLEAR_QUEUE": HandleClearQueue(p); break;
-        case "MOVE":        HandleMoveItems(p); break;
-        default:            Reply("ERR", $"Acción desconocida: {p[0]}"); break;
+        case "STOP":         HandleStop(); break;
+        case "LIGHTS":       HandleLights(p); break;
+        case "THRUST":       HandleThrust(p); break;
+        case "GYRO":         HandleGyro(p); break;
+        case "ACTIVATE":     HandleActivate(p); break;
+        case "INVOKE":       HandleInvoke(p); break;
+        case "INVOKE_ID":    HandleInvokeById(p); break;
+        case "SET_PROP":     HandleSetProperty(p); break;
+        case "SET_PROP_ID":  HandleSetPropertyById(p); break;
+        case "GET_PROP":     HandleGetProperty(p); break;
+        case "LIST_PROPS":   HandleListProps(p); break;
+        case "PRODUCE":      HandleProduce(p, false); break;
+        case "DISASSEMBLE":  HandleProduce(p, true); break;
+        case "CLEAR_QUEUE":  HandleClearQueue(p); break;
+        case "MOVE":         HandleMoveItems(p); break;
+        case "ACTIVATE_ID":  HandleActivateById(p); break;
+        case "GET_PROP_ID":  HandleGetPropertyById(p); break;
+        case "LIST_PROPS_ID":HandleListPropsById(p); break;
+        default:             Reply("ERR", $"Acción desconocida: {p[0]}"); break;
     }
+}
+
+private IMyTerminalBlock FindBlockById(long entityId)
+{
+    var block = GridTerminalSystem.GetBlockWithId(entityId);
+    if (block == null || !Me.IsSameConstructAs(block)) return null;
+    return block;
 }
 
 private IMyTerminalBlock FindBlock(string name)
 {
-    if (string.IsNullOrEmpty(name)) return null;
+    var matches = FindAllMatchingBlocks(name);
+    return matches.Count > 0 ? matches[0] : null;
+}
+
+private List<IMyTerminalBlock> FindAllMatchingBlocks(string name)
+{
+    var matches = new List<IMyTerminalBlock>();
+    if (string.IsNullOrEmpty(name)) return matches;
 
     var all = new List<IMyTerminalBlock>();
     GridTerminalSystem.GetBlocksOfType<IMyTerminalBlock>(all, b => Me.IsSameConstructAs(b));
+    Echo($"FindAllMatchingBlocks('{name}'): PB ve {all.Count} bloques");
 
+    // 1. Coincidencia exacta de CustomName
     foreach (var b in all)
         if (!string.IsNullOrEmpty(b.CustomName) && b.CustomName.Equals(name, StringComparison.OrdinalIgnoreCase))
-            return b;
+            matches.Add(b);
+    if (matches.Count > 0) return matches;
 
+    // 2. Coincidencia exacta de SubtypeName
     foreach (var b in all)
         if (!string.IsNullOrEmpty(b.BlockDefinition.SubtypeName) && b.BlockDefinition.SubtypeName.Equals(name, StringComparison.OrdinalIgnoreCase))
-            return b;
+            matches.Add(b);
+    if (matches.Count > 0) return matches;
 
+    // 3. Subcadena en CustomName
     foreach (var b in all)
         if (!string.IsNullOrEmpty(b.CustomName) && b.CustomName.IndexOf(name, StringComparison.OrdinalIgnoreCase) >= 0)
-            return b;
+        {
+            matches.Add(b);
+            if (matches.Count <= 5) Echo($"Match parcial: '{b.CustomName}'");
+        }
 
+    // 4. Subcadena en SubtypeName
     foreach (var b in all)
         if (!string.IsNullOrEmpty(b.BlockDefinition.SubtypeName) && b.BlockDefinition.SubtypeName.IndexOf(name, StringComparison.OrdinalIgnoreCase) >= 0)
-            return b;
+            matches.Add(b);
 
-    return null;
+    return matches;
 }
 
 private List<IMyTerminalBlock> FindBlocksOrGroup(string name)
 {
-    var result = new List<IMyTerminalBlock>();
-    if (string.IsNullOrEmpty(name)) return result;
+    if (string.IsNullOrEmpty(name)) return new List<IMyTerminalBlock>();
 
     var groups = new List<IMyBlockGroup>();
     GridTerminalSystem.GetBlockGroups(groups);
@@ -109,7 +134,6 @@ private List<IMyTerminalBlock> FindBlocksOrGroup(string name)
             if (g.Name.IndexOf(name, StringComparison.OrdinalIgnoreCase) >= 0) { matchedGroup = g; break; }
         }
     }
-
     if (matchedGroup != null)
     {
         var groupBlocks = new List<IMyTerminalBlock>();
@@ -117,10 +141,7 @@ private List<IMyTerminalBlock> FindBlocksOrGroup(string name)
         if (groupBlocks.Count > 0) return groupBlocks;
     }
 
-    var single = FindBlock(name);
-    if (single != null) result.Add(single);
-
-    return result;
+    return FindAllMatchingBlocks(name);
 }
 
 private float ParseF(string s, float fallback = 0f)
@@ -246,6 +267,23 @@ private void HandleActivate(string[] p)
     Reply("ERR", $"'{block.CustomName}' no soporta activación");
 }
 
+private void HandleInvokeById(string[] p)
+{
+    if (p.Length < 3) { Reply("ERR", "INVOKE_ID incompleto"); return; }
+    long entityId;
+    if (!long.TryParse(p[1], out entityId)) { Reply("ERR", $"EntityId inválido: '{p[1]}'"); return; }
+    string method = p[2];
+
+    var block = FindBlockById(entityId);
+    if (block == null) { Reply("ERR", $"Bloque ID {entityId} no encontrado"); return; }
+
+    string msg;
+    if (InvokeOnSingleBlock(block, method, out msg))
+        Reply("OK", msg);
+    else
+        Reply("ERR", $"Bloque ID {entityId} no soporta '{method}'");
+}
+
 private void HandleInvoke(string[] p)
 {
     if (p.Length < 3) { Reply("ERR", "INVOKE incompleto"); return; }
@@ -269,10 +307,10 @@ private void HandleInvoke(string[] p)
 
     if (okCount == 0)
         Reply("ERR", $"Ningún bloque en '{targetName}' soporta '{method}'");
-    else if (targets.Count == 1)
+    else if (okCount == 1)
         Reply("OK", lastMsg);
     else
-        Reply("OK", $"Grupo '{targetName}': {method} aplicado a {okCount}/{targets.Count} bloques");
+        Reply("OK", $"'{targetName}': {method} aplicado a {okCount}/{targets.Count} bloques");
 }
 
 private bool InvokeOnSingleBlock(IMyTerminalBlock block, string method, out string msg)
@@ -284,7 +322,7 @@ private bool InvokeOnSingleBlock(IMyTerminalBlock block, string method, out stri
     {
         case "StartCountdown":
             var t1 = block as IMyTimerBlock;
-            if (t1 != null) { t1.StartCountdown(); msg = $"{label}: cuenta regresiva iniciada"; return true; }
+            if (t1 != null) { t1.Enabled = true; t1.StartCountdown(); msg = $"{label}: cuenta regresiva iniciada"; return true; }
             break;
         case "StopCountdown":
             var t2 = block as IMyTimerBlock;
@@ -292,30 +330,80 @@ private bool InvokeOnSingleBlock(IMyTerminalBlock block, string method, out stri
             break;
         case "Trigger":
             var t3 = block as IMyTimerBlock;
-            if (t3 != null) { t3.Trigger(); msg = $"{label}: activado"; return true; }
+            if (t3 != null) { t3.Enabled = true; t3.Trigger(); msg = $"{label}: activado"; return true; }
             break;
         case "Connect":
             var c1 = block as IMyShipConnector;
-            if (c1 != null) { c1.Connect(); msg = $"{label}: conectado"; return true; }
+            if (c1 != null)
+            {
+                c1.Enabled = true;
+                c1.Connect();
+                if (c1.Status == MyShipConnectorStatus.Connected)
+                {
+                    string otherName = c1.OtherConnector?.CubeGrid?.CustomName ?? "otra grilla";
+                    msg = $"{label}: conectado con '{otherName}'";
+                }
+                else
+                {
+                    msg = $"{label}: sin conector en rango para acoplar ({c1.Status})";
+                }
+                return true;
+            }
             break;
         case "Disconnect":
             var c2 = block as IMyShipConnector;
-            if (c2 != null) { c2.Disconnect(); msg = $"{label}: desconectado"; return true; }
+            if (c2 != null)
+            {
+                c2.Disconnect();
+                msg = $"{label}: desconectado";
+                return true;
+            }
+            break;
+        case "SwitchLock":
+            var c3 = block as IMyShipConnector;
+            if (c3 != null)
+            {
+                c3.Enabled = true;
+                c3.ToggleConnect();
+                msg = $"{label}: {(c3.Status == MyShipConnectorStatus.Connected ? "conectado" : "desconectado")}";
+                return true;
+            }
+            var lg3 = block as IMyLandingGear;
+            if (lg3 != null)
+            {
+                lg3.Enabled = true;
+                lg3.ToggleLock();
+                msg = $"{label}: {(lg3.IsLocked ? "bloqueado" : "desbloqueado")}";
+                return true;
+            }
             break;
         case "OpenDoor":
         case "Open":
             var d1 = block as IMyDoor;
-            if (d1 != null) { d1.OpenDoor(); msg = $"{label}: puerta abierta"; return true; }
+            if (d1 != null)
+            {
+                d1.Enabled = true;
+                d1.OpenDoor();
+                msg = $"{label}: abriendo puerta";
+                return true;
+            }
             break;
         case "CloseDoor":
         case "Close":
             var d2 = block as IMyDoor;
-            if (d2 != null) { d2.CloseDoor(); msg = $"{label}: puerta cerrada"; return true; }
+            if (d2 != null)
+            {
+                d2.Enabled = true;
+                d2.CloseDoor();
+                msg = $"{label}: cerrando puerta";
+                return true;
+            }
             break;
         case "Extend":
             var pi1 = block as IMyPistonBase;
             if (pi1 != null)
             {
+                pi1.Enabled = true;
                 if (Math.Abs(pi1.Velocity) < 0.05f) pi1.Velocity = 2.0f;
                 pi1.Extend();
                 msg = $"{label}: extendiendo ({pi1.Velocity:0.##} m/s)";
@@ -326,6 +414,7 @@ private bool InvokeOnSingleBlock(IMyTerminalBlock block, string method, out stri
             var pi2 = block as IMyPistonBase;
             if (pi2 != null)
             {
+                pi2.Enabled = true;
                 if (Math.Abs(pi2.Velocity) < 0.05f) pi2.Velocity = -2.0f;
                 pi2.Retract();
                 msg = $"{label}: retrayendo ({pi2.Velocity:0.##} m/s)";
@@ -333,10 +422,19 @@ private bool InvokeOnSingleBlock(IMyTerminalBlock block, string method, out stri
             }
             break;
         case "Reverse":
+            var dRev = block as IMyDoor;
+            if (dRev != null)
+            {
+                dRev.Enabled = true;
+                dRev.ToggleDoor();
+                bool opening = dRev.Status == DoorStatus.Opening || dRev.Status == DoorStatus.Open;
+                msg = $"{label}: {(opening ? "abriendo" : "cerrando")} puerta";
+                return true;
+            }
             var pi3 = block as IMyPistonBase;
-            if (pi3 != null) { pi3.Reverse(); msg = $"{label}: invertido"; return true; }
+            if (pi3 != null) { pi3.Enabled = true; pi3.Reverse(); msg = $"{label}: invertido"; return true; }
             var rRev = block as IMyMotorStator;
-            if (rRev != null) { rRev.TargetVelocityRPM = -rRev.TargetVelocityRPM; msg = $"{label}: sentido invertido"; return true; }
+            if (rRev != null) { rRev.Enabled = true; rRev.TargetVelocityRPM = -rRev.TargetVelocityRPM; msg = $"{label}: sentido invertido"; return true; }
             break;
         case "Attach":
             var r1 = block as IMyMotorStator;
@@ -348,13 +446,82 @@ private bool InvokeOnSingleBlock(IMyTerminalBlock block, string method, out stri
             break;
         case "Lock":
             var lg1 = block as IMyLandingGear;
-            if (lg1 != null) { lg1.Lock(); msg = $"{label}: bloqueado"; return true; }
+            if (lg1 != null)
+            {
+                lg1.Enabled = true;
+                lg1.Lock();
+                msg = lg1.IsLocked
+                    ? $"{label}: bloqueado"
+                    : $"{label}: sin contacto (bloqueo automático activado)";
+                if (!lg1.IsLocked) lg1.AutoLock = true;
+                return true;
+            }
             break;
         case "Unlock":
             var lg2 = block as IMyLandingGear;
-            if (lg2 != null) { lg2.Unlock(); msg = $"{label}: desbloqueado"; return true; }
+            if (lg2 != null)
+            {
+                lg2.AutoLock = false;
+                lg2.Unlock();
+                msg = $"{label}: desbloqueado";
+                return true;
+            }
+            break;
+        case "ShootOnce":
+            var gun1 = block as IMyUserControllableGun;
+            if (gun1 != null)
+            {
+                gun1.Enabled = true;
+                gun1.ShootOnce();
+                msg = $"{label}: disparo efectuado";
+                return true;
+            }
+            break;
+        case "Shoot":
+            var gun2 = block as IMyUserControllableGun;
+            if (gun2 != null)
+            {
+                gun2.Enabled = true;
+                gun2.Shoot = true;
+                msg = $"{label}: fuego continuo activado";
+                return true;
+            }
+            break;
+        case "StopShoot":
+            var gun3 = block as IMyUserControllableGun;
+            if (gun3 != null)
+            {
+                gun3.Shoot = false;
+                msg = $"{label}: alto el fuego";
+                return true;
+            }
             break;
         case "Toggle":
+            var dTog = block as IMyDoor;
+            if (dTog != null)
+            {
+                dTog.Enabled = true;
+                dTog.ToggleDoor();
+                bool opening = dTog.Status == DoorStatus.Opening || dTog.Status == DoorStatus.Open;
+                msg = $"{label}: {(opening ? "abriendo" : "cerrando")} puerta";
+                return true;
+            }
+            var cTog = block as IMyShipConnector;
+            if (cTog != null)
+            {
+                cTog.Enabled = true;
+                cTog.ToggleConnect();
+                msg = $"{label}: {(cTog.Status == MyShipConnectorStatus.Connected ? "conectado" : "desconectado")}";
+                return true;
+            }
+            var lgTog = block as IMyLandingGear;
+            if (lgTog != null)
+            {
+                lgTog.Enabled = true;
+                lgTog.ToggleLock();
+                msg = $"{label}: {(lgTog.IsLocked ? "bloqueado" : "desbloqueado")}";
+                return true;
+            }
             var f1 = block as IMyFunctionalBlock;
             if (f1 != null) { f1.Enabled = !f1.Enabled; msg = $"{label}: {(f1.Enabled ? "encendido" : "apagado")}"; return true; }
             break;
@@ -385,6 +552,24 @@ private bool InvokeOnSingleBlock(IMyTerminalBlock block, string method, out stri
     return false;
 }
 
+private void HandleSetPropertyById(string[] p)
+{
+    if (p.Length < 5) { Reply("ERR", "SET_PROP_ID incompleto"); return; }
+    long entityId;
+    if (!long.TryParse(p[1], out entityId)) { Reply("ERR", $"EntityId inválido: '{p[1]}'"); return; }
+    string propId = p[2];
+    string value = p[4];
+
+    var block = FindBlockById(entityId);
+    if (block == null) { Reply("ERR", $"Bloque ID {entityId} no encontrado"); return; }
+
+    string msg;
+    if (SetPropertyOnSingleBlock(block, propId, value, out msg))
+        Reply("OK", msg);
+    else
+        Reply("ERR", $"Propiedad '{propId}' no aplicable en ID {entityId}");
+}
+
 private void HandleSetProperty(string[] p)
 {
     if (p.Length < 5) { Reply("ERR", "SET_PROP incompleto"); return; }
@@ -409,10 +594,24 @@ private void HandleSetProperty(string[] p)
 
     if (okCount == 0)
         Reply("ERR", $"Propiedad '{propId}' no aplicable en '{targetName}'");
-    else if (targets.Count == 1)
+    else if (okCount == 1)
         Reply("OK", lastMsg);
     else
-        Reply("OK", $"Grupo '{targetName}': {propId} = {value} ({okCount}/{targets.Count} bloques)");
+        Reply("OK", $"'{targetName}': {propId} = {value} ({okCount}/{targets.Count} bloques)");
+}
+
+private float ClampWithBlockLimit(IMyTerminalBlock block, string propId, float val)
+{
+    var prop = block.GetProperty(propId);
+    if (prop != null && prop.TypeName == "Float")
+    {
+        var fp = prop.AsFloat();
+        float min = fp.GetMinimum(block);
+        float max = fp.GetMaximum(block);
+        if (val < min) return min;
+        if (val > max) return max;
+    }
+    return val;
 }
 
 private bool SetPropertyOnSingleBlock(IMyTerminalBlock block, string propId, string value, out string msg)
@@ -433,8 +632,17 @@ private bool SetPropertyOnSingleBlock(IMyTerminalBlock block, string propId, str
                     prop.AsBool().SetValue(block, value.Equals("true", StringComparison.OrdinalIgnoreCase));
                     break;
                 case "Float":
-                    prop.AsFloat().SetValue(block, ParseF(value));
+                {
+                    var fp = prop.AsFloat();
+                    float val = ParseF(value);
+                    float min = fp.GetMinimum(block);
+                    float max = fp.GetMaximum(block);
+                    if (val < min) val = min;
+                    if (val > max) val = max;
+                    fp.SetValue(block, val);
+                    value = val.ToString("0.##", _inv);
                     break;
+                }
                 case "Color":
                     var parts = value.Split(',');
                     if (parts.Length == 3)
@@ -480,12 +688,12 @@ private bool TrySetInterfaceProperty(IMyTerminalBlock block, string propId, stri
     var light = block as IMyLightingBlock;
     if (light != null)
     {
-        if (propId == "Intensity")            { light.Intensity = ParseF(value); msg = $"{label}.Intensity = {light.Intensity:0.##}"; return true; }
-        if (propId == "Falloff")              { light.Falloff = ParseF(value); msg = $"{label}.Falloff = {light.Falloff:0.##}"; return true; }
-        if (propId == "Radius")               { light.Radius = ParseF(value); msg = $"{label}.Radius = {light.Radius:0.##}"; return true; }
-        if (propId == "BlinkIntervalSeconds") { light.BlinkIntervalSeconds = ParseF(value); msg = $"{label}.BlinkInterval = {light.BlinkIntervalSeconds:0.##}s"; return true; }
-        if (propId == "BlinkLength")          { light.BlinkLength = ParseF(value); msg = $"{label}.BlinkLength = {light.BlinkLength:0.##}"; return true; }
-        if (propId == "BlinkOffset")          { light.BlinkOffset = ParseF(value); msg = $"{label}.BlinkOffset = {light.BlinkOffset:0.##}"; return true; }
+        if (propId == "Intensity")            { light.Intensity = ParseWithBlockLimit(block, "Intensity", value); msg = $"{label}.Intensity = {light.Intensity:0.##}"; return true; }
+        if (propId == "Falloff")              { light.Falloff = ParseWithBlockLimit(block, "Falloff", value); msg = $"{label}.Falloff = {light.Falloff:0.##}"; return true; }
+        if (propId == "Radius")               { light.Radius = ParseWithBlockLimit(block, "Radius", value); msg = $"{label}.Radius = {light.Radius:0.##}"; return true; }
+        if (propId == "BlinkIntervalSeconds") { light.BlinkIntervalSeconds = ParseWithBlockLimit(block, "BlinkIntervalSeconds", value); msg = $"{label}.BlinkInterval = {light.BlinkIntervalSeconds:0.##}s"; return true; }
+        if (propId == "BlinkLength")          { light.BlinkLength = ParseWithBlockLimit(block, "BlinkLength", value); msg = $"{label}.BlinkLength = {light.BlinkLength:0.##}"; return true; }
+        if (propId == "BlinkOffset")          { light.BlinkOffset = ParseWithBlockLimit(block, "BlinkOffset", value); msg = $"{label}.BlinkOffset = {light.BlinkOffset:0.##}"; return true; }
         if (propId == "Color")
         {
             var parts = value.Split(',');
@@ -502,7 +710,7 @@ private bool TrySetInterfaceProperty(IMyTerminalBlock block, string propId, stri
     var thrust = block as IMyThrust;
     if (thrust != null && (propId == "ThrustOverridePercentage" || propId == "ThrustOverride"))
     {
-        thrust.ThrustOverridePercentage = ParseF(value);
+        thrust.ThrustOverridePercentage = ClampWithBlockLimit(block, "ThrustOverride", ParseF(value));
         msg = $"{label}.Thrust = {(thrust.ThrustOverridePercentage * 100f):0}%";
         return true;
     }
@@ -510,9 +718,39 @@ private bool TrySetInterfaceProperty(IMyTerminalBlock block, string propId, stri
     var piston = block as IMyPistonBase;
     if (piston != null)
     {
-        if (propId == "Velocity")    { piston.Velocity = ParseF(value); msg = $"{label}.Velocity = {piston.Velocity:0.##}"; return true; }
-        if (propId == "MinLimit")    { piston.MinLimit = ParseF(value); msg = $"{label}.MinLimit = {piston.MinLimit:0.##}"; return true; }
-        if (propId == "MaxLimit")    { piston.MaxLimit = ParseF(value); msg = $"{label}.MaxLimit = {piston.MaxLimit:0.##}"; return true; }
+        if (propId == "Velocity")
+        {
+            piston.Enabled = true;
+            piston.Velocity = ClampWithBlockLimit(block, "Velocity", ParseF(value));
+            msg = $"{label}.Velocity = {piston.Velocity:0.##} m/s";
+            return true;
+        }
+        if (propId == "MinLimit" || propId == "LowerLimitDeg")
+        {
+            float v = ClampWithBlockLimit(block, "LowerLimit", ParseF(value));
+            if (v > piston.MaxLimit) piston.MaxLimit = v;
+            piston.MinLimit = v;
+            if (piston.CurrentPosition < v && piston.Velocity <= 0f)
+            {
+                piston.Enabled = true;
+                piston.Velocity = 2.0f;
+            }
+            msg = $"{label}.MinLimit = {piston.MinLimit:0.##} m";
+            return true;
+        }
+        if (propId == "MaxLimit" || propId == "UpperLimitDeg")
+        {
+            float v = ClampWithBlockLimit(block, "UpperLimit", ParseF(value));
+            if (v < piston.MinLimit) piston.MinLimit = v;
+            piston.MaxLimit = v;
+            if (piston.CurrentPosition > v && piston.Velocity >= 0f)
+            {
+                piston.Enabled = true;
+                piston.Velocity = -2.0f;
+            }
+            msg = $"{label}.MaxLimit = {piston.MaxLimit:0.##} m";
+            return true;
+        }
     }
 
     var rotor = block as IMyMotorStator;
@@ -527,11 +765,27 @@ private bool TrySetInterfaceProperty(IMyTerminalBlock block, string propId, stri
             msg = $"{label}.RotateToAngle = {a:0.##}";
             return true;
         }
-        if (propId == "Torque")        { rotor.Torque = ParseF(value); msg = $"{label}.Torque = {rotor.Torque:0.##}"; return true; }
-        if (propId == "BrakingTorque") { rotor.BrakingTorque = ParseF(value); msg = $"{label}.BrakingTorque = {rotor.BrakingTorque:0.##}"; return true; }
-        if (propId == "LowerLimitDeg") { rotor.LowerLimitDeg = ParseF(value); msg = $"{label}.LowerLimitDeg = {rotor.LowerLimitDeg:0.##}"; return true; }
-        if (propId == "UpperLimitDeg") { rotor.UpperLimitDeg = ParseF(value); msg = $"{label}.UpperLimitDeg = {rotor.UpperLimitDeg:0.##}"; return true; }
-        if (propId == "Velocity")      { rotor.TargetVelocityRPM = ParseF(value); msg = $"{label}.Velocity = {rotor.TargetVelocityRPM:0.##}"; return true; }
+        if (propId == "Torque")        { rotor.Torque = ClampWithBlockLimit(block, "Torque", ParseF(value)); msg = $"{label}.Torque = {rotor.Torque:0.##}"; return true; }
+        if (propId == "BrakingTorque") { rotor.BrakingTorque = ClampWithBlockLimit(block, "BrakingTorque", ParseF(value)); msg = $"{label}.BrakingTorque = {rotor.BrakingTorque:0.##}"; return true; }
+        if (propId == "LowerLimitDeg" || propId == "MinLimit")
+        {
+            bool unlim = value.Equals("unlimited", StringComparison.OrdinalIgnoreCase) || value.Equals("ilimitado", StringComparison.OrdinalIgnoreCase);
+            float target = unlim ? float.MinValue : ParseF(value);
+            rotor.LowerLimitDeg = ClampWithBlockLimit(block, "LowerLimit", target);
+            bool isActuallyUnlim = rotor.LowerLimitDeg <= -360.5f;
+            msg = isActuallyUnlim ? $"{label}.LowerLimit = ilimitado" : $"{label}.LowerLimitDeg = {rotor.LowerLimitDeg:0.##}°";
+            return true;
+        }
+        if (propId == "UpperLimitDeg" || propId == "MaxLimit")
+        {
+            bool unlim = value.Equals("unlimited", StringComparison.OrdinalIgnoreCase) || value.Equals("ilimitado", StringComparison.OrdinalIgnoreCase);
+            float target = unlim ? float.MaxValue : ParseF(value);
+            rotor.UpperLimitDeg = ClampWithBlockLimit(block, "UpperLimit", target);
+            bool isActuallyUnlim = rotor.UpperLimitDeg >= 360.5f;
+            msg = isActuallyUnlim ? $"{label}.UpperLimit = ilimitado" : $"{label}.UpperLimitDeg = {rotor.UpperLimitDeg:0.##}°";
+            return true;
+        }
+        if (propId == "Velocity")      { rotor.TargetVelocityRPM = ClampWithBlockLimit(block, "Velocity", ParseF(value)); msg = $"{label}.Velocity = {rotor.TargetVelocityRPM:0.##}"; return true; }
     }
 
     var asm = block as IMyAssembler;
@@ -545,6 +799,7 @@ private bool TrySetInterfaceProperty(IMyTerminalBlock block, string propId, stri
     var door = block as IMyDoor;
     if (door != null && propId == "Open")
     {
+        door.Enabled = true;
         if (value.Equals("true", StringComparison.OrdinalIgnoreCase)) door.OpenDoor(); else door.CloseDoor();
         msg = $"{label}.Open = {value}";
         return true;
@@ -553,6 +808,7 @@ private bool TrySetInterfaceProperty(IMyTerminalBlock block, string propId, stri
     var connector = block as IMyShipConnector;
     if (connector != null && propId == "IsConnected")
     {
+        connector.Enabled = true;
         if (value.Equals("true", StringComparison.OrdinalIgnoreCase)) connector.Connect(); else connector.Disconnect();
         msg = $"{label}.Connect = {value}";
         return true;
@@ -562,7 +818,7 @@ private bool TrySetInterfaceProperty(IMyTerminalBlock block, string propId, stri
     if (gear != null)
     {
         if (propId == "AutoLock") { gear.AutoLock = value.Equals("true", StringComparison.OrdinalIgnoreCase); msg = $"{label}.AutoLock = {gear.AutoLock}"; return true; }
-        if (propId == "Lock")     { if (value.Equals("true", StringComparison.OrdinalIgnoreCase)) gear.Lock(); else gear.Unlock(); msg = $"{label}.Lock = {value}"; return true; }
+        if (propId == "Lock")     { gear.Enabled = true; if (value.Equals("true", StringComparison.OrdinalIgnoreCase)) gear.Lock(); else gear.Unlock(); msg = $"{label}.Lock = {value}"; return true; }
     }
 
     var tank = block as IMyGasTank;
@@ -570,6 +826,18 @@ private bool TrySetInterfaceProperty(IMyTerminalBlock block, string propId, stri
     {
         tank.Stockpile = value.Equals("true", StringComparison.OrdinalIgnoreCase);
         msg = $"{label}.Stockpile = {tank.Stockpile}";
+        return true;
+    }
+
+    var vent = block as IMyAirVent;
+    if (vent != null && propId == "Depressurize")
+    {
+        vent.Enabled = true;
+        vent.Depressurize = value.Equals("true", StringComparison.OrdinalIgnoreCase);
+        if (!vent.Depressurize && !vent.CanPressurize)
+            msg = $"{label}.Depressurize = false (ATENCIÓN: sala sin hermeticidad / fuga detectada)";
+        else
+            msg = $"{label}: {(vent.Depressurize ? "despresurizando" : "presurizando")}";
         return true;
     }
 
@@ -583,7 +851,44 @@ private bool TrySetInterfaceProperty(IMyTerminalBlock block, string propId, stri
         return true;
     }
 
+    var turret = block as IMyLargeTurretBase;
+    if (turret != null)
+    {
+        if (propId == "Range" || propId == "Radius")
+        {
+            turret.Range = ParseWithBlockLimit(block, "Range", value);
+            msg = $"{label}.Range = {turret.Range:0} m";
+            return true;
+        }
+        if (propId == "EnableIdleMovement")
+        {
+            bool enable = value.Equals("true", StringComparison.OrdinalIgnoreCase);
+            turret.SetValueBool("EnableIdleMovement", enable);
+            msg = $"{label}.IdleMovement = {enable}";
+            return true;
+        }
+    }
+
     return false;
+}
+
+private float ParseWithBlockLimit(IMyTerminalBlock block, string propId, string rawValue)
+{
+    string v = (rawValue ?? "").Trim();
+    bool isMax = v.Equals("max", StringComparison.OrdinalIgnoreCase) ||
+                 v.Equals("maximum", StringComparison.OrdinalIgnoreCase) ||
+                 v.Equals("maximo", StringComparison.OrdinalIgnoreCase) ||
+                 v.Equals("máximo", StringComparison.OrdinalIgnoreCase) ||
+                 v.Equals("unlimited", StringComparison.OrdinalIgnoreCase) ||
+                 v.Equals("ilimitado", StringComparison.OrdinalIgnoreCase);
+
+    bool isMin = v.Equals("min", StringComparison.OrdinalIgnoreCase) ||
+                 v.Equals("minimum", StringComparison.OrdinalIgnoreCase) ||
+                 v.Equals("minimo", StringComparison.OrdinalIgnoreCase) ||
+                 v.Equals("mínimo", StringComparison.OrdinalIgnoreCase);
+
+    float val = isMax ? float.MaxValue : (isMin ? float.MinValue : ParseF(v));
+    return ClampWithBlockLimit(block, propId, val);
 }
 
 private void HandleGetProperty(string[] p)
@@ -761,13 +1066,25 @@ private void HandleProduce(string[] p, bool disassemble)
     IMyAssembler assembler = null;
     if (!string.IsNullOrEmpty(blockName) && !blockName.Equals("auto", StringComparison.OrdinalIgnoreCase))
     {
-        assembler = FindBlock(blockName) as IMyAssembler;
+        long id;
+        if (long.TryParse(blockName, out id))
+            assembler = FindBlockById(id) as IMyAssembler;
+        if (assembler == null)
+            assembler = FindBlock(blockName) as IMyAssembler;
     }
     if (assembler == null)
     {
         var list = new List<IMyAssembler>();
-        GridTerminalSystem.GetBlocksOfType<IMyAssembler>(list, b => Me.IsSameConstructAs(b) && b.Enabled);
-        if (list.Count > 0) assembler = list[0];
+        GridTerminalSystem.GetBlocksOfType<IMyAssembler>(list, b => Me.IsSameConstructAs(b));
+        foreach (var a in list)
+        {
+            if (a.BlockDefinition.SubtypeName.IndexOf("SurvivalKit", StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                assembler = a;
+                break;
+            }
+        }
+        if (assembler == null && list.Count > 0) assembler = list[0];
     }
     if (assembler == null)
     {
@@ -809,7 +1126,12 @@ private void HandleClearQueue(string[] p)
     var targets = new List<IMyAssembler>();
     if (!string.IsNullOrEmpty(blockName) && !blockName.Equals("auto", StringComparison.OrdinalIgnoreCase))
     {
-        var single = FindBlock(blockName) as IMyAssembler;
+        IMyAssembler single = null;
+        long id;
+        if (long.TryParse(blockName, out id))
+            single = FindBlockById(id) as IMyAssembler;
+        if (single == null)
+            single = FindBlock(blockName) as IMyAssembler;
         if (single != null) targets.Add(single);
     }
     if (targets.Count == 0)
@@ -888,24 +1210,36 @@ private void HandleMoveItems(string[] p)
 
     var srcBlocks = new List<IMyTerminalBlock>();
     var seenIds = new HashSet<long>();
+    bool explicitSource = !string.IsNullOrEmpty(srcName) && !srcName.Equals("auto", StringComparison.OrdinalIgnoreCase);
 
-    if (!string.IsNullOrEmpty(srcName) && !srcName.Equals("auto", StringComparison.OrdinalIgnoreCase)
-        && !srcName.Equals(dstName, StringComparison.OrdinalIgnoreCase))
+    if (explicitSource)
     {
+        if (srcName.Equals(dstName, StringComparison.OrdinalIgnoreCase))
+        {
+            Reply("ERR", "El contenedor de origen y destino son el mismo");
+            return;
+        }
         foreach (var b in FindBlocksOrGroup(srcName))
         {
             if (b.HasInventory && b.EntityId != dstBlock.EntityId && seenIds.Add(b.EntityId))
                 srcBlocks.Add(b);
         }
+        if (srcBlocks.Count == 0)
+        {
+            Reply("ERR", $"Origen '{srcName}' no encontrado o sin inventario");
+            return;
+        }
     }
-
-    var allInvBlocks = new List<IMyTerminalBlock>();
-    GridTerminalSystem.GetBlocksOfType<IMyTerminalBlock>(allInvBlocks,
-        b => Me.IsSameConstructAs(b) && b.HasInventory && b.EntityId != dstBlock.EntityId);
-    foreach (var b in allInvBlocks)
+    else
     {
-        if (seenIds.Add(b.EntityId))
-            srcBlocks.Add(b);
+        var allInvBlocks = new List<IMyTerminalBlock>();
+        GridTerminalSystem.GetBlocksOfType<IMyTerminalBlock>(allInvBlocks,
+            b => Me.IsSameConstructAs(b) && b.HasInventory && b.EntityId != dstBlock.EntityId);
+        foreach (var b in allInvBlocks)
+        {
+            if (seenIds.Add(b.EntityId))
+                srcBlocks.Add(b);
+        }
     }
 
     if (srcBlocks.Count == 0)
@@ -927,32 +1261,35 @@ private void HandleMoveItems(string[] p)
 
     foreach (var srcBlock in srcBlocks)
     {
-        if (remaining <= 0) break;
+        if (remaining <= 0 || dstInv.IsFull) break;
         if (!srcBlock.HasInventory || srcBlock.EntityId == dstBlock.EntityId) continue;
 
-        var srcInv = srcBlock.GetInventory(srcBlock.InventoryCount - 1);
-        var items = new List<MyInventoryItem>();
-        srcInv.GetItems(items);
-
-        for (int i = items.Count - 1; i >= 0 && remaining > 0; i--)
+        for (int invIdx = 0; invIdx < srcBlock.InventoryCount && remaining > 0 && !dstInv.IsFull; invIdx++)
         {
-            var it = items[i];
-            string sub = it.Type.SubtypeId;
-            string typeId = it.Type.TypeId;
+            var srcInv = srcBlock.GetInventory(invIdx);
+            var items = new List<MyInventoryItem>();
+            srcInv.GetItems(items);
 
-            if (wantIngot && typeId.IndexOf("Ingot", StringComparison.OrdinalIgnoreCase) < 0) continue;
-            if (wantOre   && typeId.IndexOf("Ore", StringComparison.OrdinalIgnoreCase) < 0) continue;
-
-            bool match = string.IsNullOrEmpty(cleanSub) || cleanSub.Equals("ALL", StringComparison.OrdinalIgnoreCase)
-                      || sub.Equals(cleanSub, StringComparison.OrdinalIgnoreCase)
-                      || sub.IndexOf(cleanSub, StringComparison.OrdinalIgnoreCase) >= 0;
-            if (!match) continue;
-
-            MyFixedPoint toMove = it.Amount < remaining ? it.Amount : remaining;
-            if (srcInv.TransferItemTo(dstInv, i, null, true, toMove))
+            for (int i = items.Count - 1; i >= 0 && remaining > 0 && !dstInv.IsFull; i--)
             {
-                movedTotal += toMove;
-                remaining -= toMove;
+                var it = items[i];
+                string sub = it.Type.SubtypeId;
+                string typeId = it.Type.TypeId;
+
+                if (wantIngot && typeId.IndexOf("Ingot", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                if (wantOre   && typeId.IndexOf("Ore", StringComparison.OrdinalIgnoreCase) < 0) continue;
+
+                bool match = string.IsNullOrEmpty(cleanSub) || cleanSub.Equals("ALL", StringComparison.OrdinalIgnoreCase)
+                          || sub.Equals(cleanSub, StringComparison.OrdinalIgnoreCase)
+                          || sub.IndexOf(cleanSub, StringComparison.OrdinalIgnoreCase) >= 0;
+                if (!match) continue;
+
+                MyFixedPoint toMove = it.Amount < remaining ? it.Amount : remaining;
+                if (srcInv.TransferItemTo(dstInv, i, null, true, toMove))
+                {
+                    movedTotal += toMove;
+                    remaining -= toMove;
+                }
             }
         }
     }
@@ -961,5 +1298,89 @@ private void HandleMoveItems(string[] p)
     if (movedTotal > 0)
         Reply("OK", $"Transferidos {(double)movedTotal:0.##}x {itemSub} hacia '{dstLabel}'");
     else
-        Reply("ERR", $"No encontré '{itemSub}' disponible para mover hacia '{dstLabel}'");
+        Reply("ERR", dstInv.IsFull
+            ? $"El destino '{dstLabel}' está lleno"
+            : $"No encontré '{itemSub}' disponible{(explicitSource ? $" en '{srcName}'" : "")} o no hay conexión de cintas hacia '{dstLabel}'");
+}
+
+private void HandleActivateById(string[] p)
+{
+    if (p.Length < 2) { Reply("ERR", "ACTIVATE_ID sin ID"); return; }
+    long entityId;
+    if (!long.TryParse(p[1], out entityId)) { Reply("ERR", $"EntityId inválido: '{p[1]}'"); return; }
+    var block = FindBlockById(entityId);
+    if (block == null) { Reply("ERR", $"Bloque ID {entityId} no encontrado"); return; }
+
+    var timer = block as IMyTimerBlock;
+    if (timer != null) { timer.Enabled = true; timer.StartCountdown(); Reply("OK", $"Temporizador '{block.CustomName}' iniciado"); return; }
+
+    var functional = block as IMyFunctionalBlock;
+    if (functional != null) { functional.Enabled = true; Reply("OK", $"'{block.CustomName}' activado"); return; }
+
+    Reply("ERR", $"'{block.CustomName}' no soporta activación");
+}
+
+private void HandleGetPropertyById(string[] p)
+{
+    if (p.Length < 3) { Reply("ERR", "GET_PROP_ID incompleto"); return; }
+    long entityId;
+    if (!long.TryParse(p[1], out entityId)) { Reply("ERR", $"EntityId inválido: '{p[1]}'"); return; }
+    string propId = p[2];
+
+    var block = FindBlockById(entityId);
+    if (block == null) { Reply("ERR", $"Bloque ID {entityId} no encontrado"); return; }
+
+    string label = string.IsNullOrEmpty(block.CustomName) ? entityId.ToString() : block.CustomName;
+    string ifaceResult;
+    if (TryGetInterfaceProperty(block, propId, label, out ifaceResult)) { Reply("OK", ifaceResult); return; }
+
+    var prop = block.GetProperty(propId);
+    if (prop == null) { Reply("ERR", $"Propiedad '{propId}' no existe en '{label}'"); return; }
+    Reply("OK", $"{label}.{prop.Id} = {ReadTerminalPropertyValue(block, prop)}");
+}
+
+private string ReadTerminalPropertyValue(IMyTerminalBlock block, ITerminalProperty prop)
+{
+    try
+    {
+        switch (prop.TypeName)
+        {
+            case "Boolean": return prop.AsBool().GetValue(block) ? "true" : "false";
+            case "Float":   return prop.AsFloat().GetValue(block).ToString("0.##", _inv);
+            case "Color":
+                var c = prop.AsColor().GetValue(block);
+                return $"{c.R},{c.G},{c.B}";
+            case "Int64":
+            case "Enum":
+                var ip = prop as ITerminalProperty<long>;
+                return ip != null ? ip.GetValue(block).ToString() : "(no legible)";
+            case "String":
+                var sp = prop as ITerminalProperty<string>;
+                return sp != null ? sp.GetValue(block) : "(no legible)";
+            default:
+                return $"(tipo '{prop.TypeName}' no soportado)";
+        }
+    }
+    catch (Exception ex)
+    {
+        return $"(error: {ex.Message})";
+    }
+}
+
+private void HandleListPropsById(string[] p)
+{
+    if (p.Length < 2) { Reply("ERR", "LIST_PROPS_ID sin ID"); return; }
+    long entityId;
+    if (!long.TryParse(p[1], out entityId)) { Reply("ERR", $"EntityId inválido: '{p[1]}'"); return; }
+
+    var block = FindBlockById(entityId);
+    if (block == null) { Reply("ERR", $"Bloque ID {entityId} no encontrado"); return; }
+
+    var props = new List<ITerminalProperty>();
+    block.GetProperties(props, null);
+    var names = new List<string>();
+    foreach (var pr in props) names.Add($"{pr.Id}({pr.TypeName})");
+
+    string label = string.IsNullOrEmpty(block.CustomName) ? entityId.ToString() : block.CustomName;
+    Reply("OK", $"Props de {label}: {string.Join(", ", names)}");
 }

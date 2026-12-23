@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using LLama;
 using LLama.Common;
@@ -18,7 +20,7 @@ namespace ClientPlugin
         private ModelParams _modelParams;
         private readonly object _inferenceLock = new object();
 
-        private const uint ContextSize = 4096;
+        private const uint ContextSize = 8192;
 
         [DllImport("libc", SetLastError = true)]
         private static extern int unsetenv(string name);
@@ -121,13 +123,13 @@ namespace ClientPlugin
                 ContextSize = ContextSize,
                 GpuLayerCount = 99,
                 MainGpu = 0,
-                Threads = 3,
-                BatchSize = 128,
-                UBatchSize = 128,
-                FlashAttention = false
+                Threads = 2,
+                BatchSize = 64,
+                UBatchSize = 64,
+                FlashAttention = true
             };
 
-            Dbg($"Cargando modelo GGUF (Context={ContextSize}): {ggufFile}");
+            Dbg($"Cargando modelo GGUF (Context={ContextSize}, Batch=64, FlashAttn=true): {ggufFile}");
             _llamaModel = LLamaWeights.LoadFromFile(_modelParams);
 
             string sysInfo = Marshal.PtrToStringUTF8(NativeApi.llama_print_system_info()) ?? "";
@@ -167,10 +169,8 @@ namespace ClientPlugin
         {
             if (File.Exists(path) && path.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase))
                 return path;
-
             if (Directory.Exists(path))
                 return Directory.GetFiles(path, "*.gguf", SearchOption.TopDirectoryOnly).FirstOrDefault();
-
             return null;
         }
 
@@ -189,6 +189,7 @@ namespace ClientPlugin
 
             try
             {
+                Thread.CurrentThread.Priority = ThreadPriority.BelowNormal;
                 var executor = new StatelessExecutor(_llamaModel, _modelParams);
                 string promptToRun = $"<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n";
 
@@ -207,7 +208,7 @@ namespace ClientPlugin
                 await foreach (var piece in executor.InferAsync(promptToRun, inferenceParams))
                 {
                     sb.Append(piece);
-                    await Task.Delay(8);
+                    await Task.Delay(5);
                 }
 
                 return sb.ToString()
@@ -235,10 +236,14 @@ namespace ClientPlugin
             if (_llamaModel == null || _modelParams == null)
                 return "Error: Modelo no cargado.";
 
+            var sw = Stopwatch.StartNew();
             try
             {
+                Thread.CurrentThread.Priority = ThreadPriority.BelowNormal;
                 var executor = new StatelessExecutor(_llamaModel, _modelParams);
                 string promptToRun = $"<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n";
+
+                RecordInferenceStart(promptToRun);
 
                 var inferenceParams = new InferenceParams
                 {
@@ -247,23 +252,24 @@ namespace ClientPlugin
                     SamplingPipeline = new DefaultSamplingPipeline
                     {
                         Temperature = 0.0f,
-                        TopK = 1
+                        TopK = 1,
+                        RepeatPenalty = 1.15f
                     }
                 };
 
                 var sb = new StringBuilder();
+                int tokenCount = 0;
                 await foreach (var piece in executor.InferAsync(promptToRun, inferenceParams))
                 {
                     sb.Append(piece);
-                    if (IsJsonComplete(sb.ToString()))
-                        break;
-                    await Task.Delay(8);
+                    tokenCount++;
+                    if (IsJsonComplete(sb.ToString())) break;
+                    await Task.Delay(5);
                 }
 
-                return sb.ToString()
-                    .Replace("<|im_end|>", "")
-                    .Replace("<|endoftext|>", "")
-                    .Trim();
+                sw.Stop();
+                RecordInferenceEnd(sb.ToString(), tokenCount, sw.ElapsedMilliseconds);
+                return sb.ToString().Replace("<|im_end|>", "").Replace("<|endoftext|>", "").Trim();
             }
             catch (Exception ex)
             {
