@@ -1,5 +1,16 @@
 private readonly StringBuilder _batchOut = new StringBuilder();
 private readonly System.Globalization.CultureInfo _inv = System.Globalization.CultureInfo.InvariantCulture;
+private string _autoMode = "NONE"; // "NONE", "LAND", "DOCK"
+private Vector3D _moveTargetPos;
+private Vector3D _dockTargetPos;
+private Vector3D _dockTargetForward;
+private Vector3D _dockTargetUp;
+private Vector3D _landSurfacePoint;
+private Vector3D _landApproachDir;
+private Vector3D _fixedForward;
+private bool _hasZeroGLandTarget = false;
+private string _dockTargetName = "";
+private int _dockPhase = 0; // 0 = alineando a 12m, 1 = acercamiento final
 
 public Program()
 {
@@ -8,19 +19,21 @@ public Program()
 
 public void Main(string argument, UpdateType updateSource)
 {
-    string data = Me.CustomData;
-    if (string.IsNullOrEmpty(data)) return;
-    if (data.StartsWith("RES|") || data.StartsWith("STATE|")) return;
-
-    Me.CustomData = "";
     _batchOut.Clear();
+    UpdatePrecisionAutopilot();
+    Runtime.UpdateFrequency = (_autoMode != "NONE") ? UpdateFrequency.Update1 : UpdateFrequency.Update10;
 
-    var commands = data.Split(';');
-    foreach (var cmd in commands)
+    string data = Me.CustomData;
+    if (!string.IsNullOrEmpty(data) && !data.StartsWith("RES|") && !data.StartsWith("STATE|"))
     {
-        string trimmed = cmd.Trim();
-        if (string.IsNullOrEmpty(trimmed)) continue;
-        ProcessCommand(trimmed);
+        Me.CustomData = "";
+        var commands = data.Split(';');
+        foreach (var cmd in commands)
+        {
+            string trimmed = cmd.Trim();
+            if (string.IsNullOrEmpty(trimmed)) continue;
+            ProcessCommand(trimmed);
+        }
     }
 
     if (_batchOut.Length > 0)
@@ -61,6 +74,11 @@ private void ProcessCommand(string data)
         case "ACTIVATE_ID":  HandleActivateById(p); break;
         case "GET_PROP_ID":  HandleGetPropertyById(p); break;
         case "LIST_PROPS_ID":HandleListPropsById(p); break;
+        case "NAVIGATE":     HandleNavigate(p); break;
+        case "MOVE_REL":     HandleMoveRelative(p); break;
+        case "LAND":         HandleLand(); break;
+        case "DOCK":         HandleDock(p); break;
+        case "LEVEL":        HandleLevel(); break;
         default:             Reply("ERR", $"Acción desconocida: {p[0]}"); break;
     }
 }
@@ -153,15 +171,788 @@ private float ParseF(string s, float fallback = 0f)
 private List<IMyThrust> Thrusters()
 {
     var list = new List<IMyThrust>();
-    GridTerminalSystem.GetBlocksOfType<IMyThrust>(list, b => Me.IsSameConstructAs(b));
+    GridTerminalSystem.GetBlocksOfType<IMyThrust>(list, b => b.CubeGrid == Me.CubeGrid);
     return list;
 }
 
 private List<IMyGyro> Gyros()
 {
     var list = new List<IMyGyro>();
-    GridTerminalSystem.GetBlocksOfType<IMyGyro>(list, b => Me.IsSameConstructAs(b));
+    GridTerminalSystem.GetBlocksOfType<IMyGyro>(list, b => b.CubeGrid == Me.CubeGrid);
     return list;
+}
+
+private void HandleNavigate(string[] p)
+{
+    ReleaseDockingAndGear();
+    if (p.Length < 5) { Reply("ERR", "NAVIGATE incompleto"); return; }
+    string destName = p[1];
+    double x, y, z;
+    if (!double.TryParse(p[2], System.Globalization.NumberStyles.Float, _inv, out x) ||
+        !double.TryParse(p[3], System.Globalization.NumberStyles.Float, _inv, out y) ||
+        !double.TryParse(p[4], System.Globalization.NumberStyles.Float, _inv, out z))
+    {
+        Reply("ERR", "Coordenadas GPS inválidas");
+        return;
+    }
+
+    float speedLimit = p.Length >= 6 ? ParseF(p[5], 100f) : 100f;
+    if (speedLimit <= 1f) speedLimit = 100f;
+    float standoffNote = p.Length >= 7 ? ParseF(p[6], 0f) : 0f;
+
+    var remotes = new List<IMyRemoteControl>();
+    GridTerminalSystem.GetBlocksOfType<IMyRemoteControl>(remotes, b => Me.IsSameConstructAs(b) && b.IsFunctional);
+    if (remotes.Count == 0)
+    {
+        Reply("ERR", "La nave no tiene un bloque de Control Remoto operativo");
+        return;
+    }
+
+    IMyRemoteControl rc = remotes[0];
+    foreach (var r in remotes)
+        if (r.IsMainCockpit) { rc = r; break; }
+
+    _autoMode = "NONE";
+    foreach (var t in Thrusters()) { t.Enabled = true; t.ThrustOverridePercentage = 0f; }
+    foreach (var g in Gyros()) { g.Enabled = true; g.GyroOverride = false; }
+
+    Vector3D destPos = new Vector3D(x, y, z);
+    double dist = Vector3D.Distance(rc.GetPosition(), destPos);
+
+    rc.DampenersOverride = true;
+    rc.SetAutoPilotEnabled(false);
+    rc.ClearWaypoints();
+    rc.FlightMode = FlightMode.OneWay;
+    rc.SetCollisionAvoidance(true);
+    rc.SpeedLimit = speedLimit;
+
+    // Si estamos en gravedad planetaria y el destino está a >250 m, elevar primero a +120 m para no rozar el terreno
+    Vector3D grav = rc.GetNaturalGravity();
+    if (grav.LengthSquared() > 0.01 && dist > 250.0)
+    {
+        Vector3D upDir = -Vector3D.Normalize(grav);
+        double altitude = 0.0;
+        rc.TryGetPlanetElevation(MyPlanetElevation.Surface, out altitude);
+        if (altitude < 100.0)
+        {
+            Vector3D climbPoint = rc.GetPosition() + upDir * (120.0 - altitude);
+            rc.AddWaypoint(climbPoint, "Ascenso seguro");
+        }
+        Vector3D highApproach = destPos + upDir * 80.0;
+        rc.AddWaypoint(highApproach, "Aproximación alta");
+    }
+
+    rc.AddWaypoint(destPos, destName);
+    rc.SetAutoPilotEnabled(true);
+
+    string marginText = standoffNote > 0f ? $", parada a {standoffNote:0} m del objetivo" : "";
+    Reply("OK", $"Piloto automático activado hacia '{destName}' ({dist:0} m{marginText}, evasión ON)");
+}
+
+private void HandleMoveRelative(string[] p)
+{
+    ReleaseDockingAndGear();
+    // Formato: MOVE_REL|axis|meters
+    if (p.Length < 3) { Reply("ERR", "MOVE_REL incompleto"); return; }
+    string axis = p[1].ToLowerInvariant();
+    double meters = Math.Abs((double)ParseF(p[2], 0f));
+    if (meters < 0.5) { Reply("ERR", "Distancia demasiado corta"); return; }
+
+    var rc = GetPrimaryController();
+    if (rc == null) { Reply("ERR", "No hay cabina o control remoto operativo"); return; }
+
+    var refM = rc.WorldMatrix;
+    Vector3D dir;
+    switch (axis)
+    {
+        case "forward":  dir = refM.Forward;  break;
+        case "backward": dir = refM.Backward; break;
+        case "left":     dir = refM.Left;     break;
+        case "right":    dir = refM.Right;    break;
+        case "up":       dir = refM.Up;       break;
+        case "down":     dir = refM.Down;     break;
+        default:
+            Reply("ERR", $"Dirección desconocida: {axis}");
+            return;
+    }
+
+    foreach (var t in Thrusters()) { t.Enabled = true; t.ThrustOverridePercentage = 0f; }
+    foreach (var g in Gyros()) { g.Enabled = true; g.GyroOverride = false; }
+
+    EnableCollisionSensors();
+    rc.DampenersOverride = true;
+    var remote = rc as IMyRemoteControl;
+    if (remote != null) remote.SetAutoPilotEnabled(false);
+
+    _moveTargetPos = rc.GetPosition() + (dir * meters);
+    _autoMode = "MOVE_REL";
+    Reply("OK", $"Desplazando {meters:0} m ({axis}) con compensación de masa y anticolisión");
+}
+
+private Vector3D GetLandingGearDownDirection(IMyShipController rc)
+{
+    var gears = new List<IMyLandingGear>();
+    GridTerminalSystem.GetBlocksOfType<IMyLandingGear>(gears, b => Me.IsSameConstructAs(b) && b.IsFunctional);
+    if (gears.Count > 0)
+    {
+        Vector3D sum = Vector3D.Zero;
+        foreach (var g in gears)
+            sum += g.WorldMatrix.Down; // En SE, Down es la cara magnética del tren/placa
+        if (sum.LengthSquared() > 0.001)
+            return Vector3D.Normalize(sum);
+    }
+    return rc != null ? rc.WorldMatrix.Down : Me.WorldMatrix.Down;
+}
+
+private double MeasureDistanceToSurface(Vector3D scanDir, double maxScan, out Vector3D hitPoint)
+{
+    double dist;
+    MeasureSurfaceNormal(scanDir, maxScan, out dist, out hitPoint);
+    return dist;
+}
+
+private void HandleLand()
+{
+    var rc = GetPrimaryController();
+    if (rc == null) { Reply("ERR", "No hay cabina o control remoto operativo"); return; }
+
+    var gears = new List<IMyLandingGear>();
+    GridTerminalSystem.GetBlocksOfType<IMyLandingGear>(gears, b => Me.IsSameConstructAs(b));
+    if (gears.Count == 0)
+    {
+        Reply("ERR", "Esta nave no tiene trenes de aterrizaje ni placas magnéticas");
+        return;
+    }
+    foreach (var g in gears) { g.Enabled = true; g.AutoLock = true; }
+
+    foreach (var t in Thrusters()) { t.Enabled = true; t.ThrustOverridePercentage = 0f; }
+    foreach (var g in Gyros()) { g.Enabled = true; }
+
+    EnableCollisionSensors();
+    rc.DampenersOverride = true;
+    var remote = rc as IMyRemoteControl;
+    if (remote != null) remote.SetAutoPilotEnabled(false);
+
+    _hasZeroGLandTarget = false;
+    Vector3D grav = rc.GetNaturalGravity();
+
+    // Si estamos en gravedad cero (asteroide o estación espacial), buscar superficie con cámaras
+    if (grav.LengthSquared() < 0.01)
+    {
+        Vector3D gearDir = GetLandingGearDownDirection(rc);
+        Vector3D hitPt;
+        double d = MeasureDistanceToSurface(gearDir, 150.0, out hitPt);
+        if (d < 150.0)
+        {
+            _landSurfacePoint = hitPt;
+            _landApproachDir = Vector3D.Normalize(hitPt - rc.GetPosition());
+            _hasZeroGLandTarget = true;
+        }
+        else
+        {
+            // Intentar con cámaras frontales por si el jugador está mirando el asteroide de frente
+            d = MeasureDistanceToSurface(rc.WorldMatrix.Forward, 150.0, out hitPt);
+            if (d < 150.0)
+            {
+                _landSurfacePoint = hitPt;
+                _landApproachDir = Vector3D.Normalize(hitPt - rc.GetPosition());
+                _hasZeroGLandTarget = true;
+            }
+            else
+            {
+                Reply("ERR", "En gravedad cero, orienta los trenes o una cámara hacia el asteroide/plataforma (<150 m) para aterrizar");
+                return;
+            }
+        }
+    }
+    _fixedForward = rc.WorldMatrix.Forward;
+    _autoMode = "LAND";
+    Reply("OK", "Iniciando aterrizaje de precisión (orientando trenes hacia la superficie y descenso suave)");
+}
+
+private IMyShipConnector GetPrimaryConnector()
+{
+    var list = new List<IMyShipConnector>();
+    GridTerminalSystem.GetBlocksOfType<IMyShipConnector>(list, b => Me.IsSameConstructAs(b) && b.IsFunctional);
+    return list.Count > 0 ? list[0] : null;
+}
+
+private void AlignShipToVectors(IMyShipController rc, Vector3D desiredForward, Vector3D desiredUp)
+{
+    AlignMatrixToVectors(rc, rc.WorldMatrix, desiredForward, desiredUp);
+}
+
+private void AlignBlockToVectors(IMyTerminalBlock block, Vector3D desiredForward, Vector3D desiredUp)
+{
+    var rc = GetPrimaryController();
+    AlignMatrixToVectors(rc, block.WorldMatrix, desiredForward, desiredUp);
+}
+
+private void AlignGearToSurface(IMyShipController rc, Vector3D currentGearDir, Vector3D targetSurfaceDir)
+{
+    Vector3D desiredUp = -Vector3D.Normalize(targetSurfaceDir);
+    Vector3D refFwd = _fixedForward.LengthSquared() > 0.01 ? _fixedForward : rc.WorldMatrix.Forward;
+
+    // Proyectar el rumbo fijo guardado sobre el horizonte perpendicular a desiredUp
+    Vector3D desiredFwd = refFwd - Vector3D.Dot(refFwd, desiredUp) * desiredUp;
+    if (desiredFwd.LengthSquared() < 0.01)
+    {
+        Vector3D refRight = rc.WorldMatrix.Right;
+        desiredFwd = Vector3D.Cross(desiredUp, refRight);
+        if (desiredFwd.LengthSquared() < 0.01)
+            desiredFwd = Vector3D.Cross(desiredUp, rc.WorldMatrix.Forward);
+    }
+    desiredFwd = Vector3D.Normalize(desiredFwd);
+    AlignMatrixToVectors(rc, rc.WorldMatrix, desiredFwd, desiredUp);
+}
+
+private int _autoTicks = 0;
+
+private Vector3D MeasureSurfaceNormal(Vector3D scanDir, double maxScan, out double hitDistance, out Vector3D hitPoint)
+{
+    hitDistance = double.MaxValue;
+    hitPoint = Vector3D.Zero;
+    scanDir = Vector3D.Normalize(scanDir);
+
+    var cams = new List<IMyCameraBlock>();
+    GridTerminalSystem.GetBlocksOfType<IMyCameraBlock>(cams, b => Me.IsSameConstructAs(b) && b.IsFunctional);
+
+    foreach (var cam in cams)
+    {
+        if (!cam.EnableRaycast) cam.EnableRaycast = true;
+        if (Vector3D.Dot(cam.WorldMatrix.Forward, scanDir) < 0.55) continue;
+        if (!cam.CanScan(maxScan)) continue;
+
+        MyDetectedEntityInfo hCenter = cam.Raycast(maxScan, 0f, 0f);
+        if (!hCenter.IsEmpty() && hCenter.EntityId != Me.CubeGrid.EntityId && hCenter.HitPosition.HasValue)
+        {
+            double d = Vector3D.Distance(cam.GetPosition(), hCenter.HitPosition.Value);
+            if (d < hitDistance)
+            {
+                hitDistance = d;
+                hitPoint = hCenter.HitPosition.Value;
+
+                // Intentar muestrear 2 puntos cercanos (8° adelante y 8° derecha) para calcular la inclinación de la cuesta
+                if (cam.CanScan(maxScan) && cam.CanScan(maxScan))
+                {
+                    var h1 = cam.Raycast(maxScan, 8f, 0f);
+                    var h2 = cam.Raycast(maxScan, 0f, 8f);
+                    if (!h1.IsEmpty() && !h2.IsEmpty() && h1.HitPosition.HasValue && h2.HitPosition.HasValue)
+                    {
+                        Vector3D v1 = h1.HitPosition.Value - hCenter.HitPosition.Value;
+                        Vector3D v2 = h2.HitPosition.Value - hCenter.HitPosition.Value;
+                        Vector3D n = Vector3D.Cross(v1, v2);
+                        if (n.LengthSquared() > 0.0001)
+                        {
+                            n = Vector3D.Normalize(n);
+                            // Asegurar que la normal apunta hacia la nave (opuesta a scanDir)
+                            if (Vector3D.Dot(n, -scanDir) < 0) n = -n;
+                            return n;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return Vector3D.Zero;
+}
+
+// Signos confirmados empíricamente con GYRO|0.1|0|0, GYRO|0|0.1|0, GYRO|0|0|0.1
+private const double PitchSign = -1.0;
+private const double YawSign   = -1.0;
+private const double RollSign  = 1.0;
+
+private void AlignMatrixToVectors(IMyShipController rc, MatrixD current, Vector3D desiredForward, Vector3D desiredUp)
+{
+    Vector3D f = Vector3D.Normalize(desiredForward);
+    Vector3D u = Vector3D.Normalize(desiredUp - Vector3D.Dot(desiredUp, f) * f);
+    if (u.LengthSquared() < 0.01) u = current.Up;
+
+    // Error de rotación: eje × ángulo aproximado
+    Vector3D rotError = Vector3D.Cross(current.Forward, f) + Vector3D.Cross(current.Up, u);
+
+    // Deadlock 180°: si Forward o Up están invertidos, forzar un eje perpendicular
+    if (Vector3D.Dot(current.Forward, f) < -0.9)
+        rotError += current.Up * 1.0;
+    if (Vector3D.Dot(current.Up, u) < -0.9)
+        rotError += current.Forward * 1.0;
+
+    Vector3D angVel = rc != null ? rc.GetShipVelocities().AngularVelocity : Vector3D.Zero;
+
+    double errSq = rotError.LengthSquared();
+    double avSq  = angVel.LengthSquared();
+
+    // Zona muerta muy fina: ~0.1° de error y ~0.1°/s de velocidad angular.
+    // En LEVEL liberamos override (para soltar giros al terminar).
+    // En LAND/DOCK NO liberamos: mantenemos el PD activo para no perder precisión al final del descenso.
+    if (errSq < 3e-6 && avSq < 3e-6)
+    {
+        if (_autoMode == "LEVEL")
+        {
+            var gyros0 = Gyros();
+            foreach (var g in gyros0) g.GyroOverride = false;
+            return;
+        }
+        // En DOCK/LAND caemos al PD para mantener posición con comandos diminutos
+    }
+
+    // PD adaptativo: rápido lejos del objetivo, preciso cerca, siempre bien amortiguado
+    double errLen = Math.Sqrt(errSq);
+    double kp, kd;
+    if (errLen > 0.30)      { kp = 1.2; kd = 1.6; }  // error grande: rápido
+    else if (errLen > 0.05) { kp = 1.5; kd = 1.8; }  // error medio
+    else                    { kp = 2.0; kd = 2.2; }  // error pequeño: preciso y bien amortiguado
+
+    // NOTA: si la nave oscila con el signo '-' del término derivativo,
+    // cambia a '+' (indica que AngularVelocity de SE viene con signo invertido
+    // respecto al cross product). Los signos de Pitch/Yaw/Roll ya están confirmados.
+    Vector3D raw = (rotError * kp) - (angVel * kd);
+
+    // Saturación suave (racional): y = limit * x / sqrt(limit² + x²)
+    // Comportamiento: lineal cerca de 0, satura suavemente a 'limit' para errores grandes.
+    // Evita el escalón brusco de ClampToSphere cuando el error cruza el umbral.
+    const double limit = 0.5;
+    double rawLen = raw.Length();
+    Vector3D desiredWorldAngVel;
+    if (rawLen > 1e-6)
+    {
+        double softLen = limit * rawLen / Math.Sqrt(limit * limit + rawLen * rawLen);
+        desiredWorldAngVel = raw * (softLen / rawLen);
+    }
+    else
+    {
+        desiredWorldAngVel = Vector3D.Zero;
+    }
+
+    // Sin 'scale = 1/gyroCount': cada giroscopio usa su autoridad real.
+    // Si la nave oscila con varios giros, baja kp/kd (arriba), no el scale.
+    var gyros = Gyros();
+    foreach (var g in gyros)
+    {
+        g.Enabled = true;
+        g.GyroOverride = true;
+
+        double pitch = Vector3D.Dot(desiredWorldAngVel, g.WorldMatrix.Right)  * PitchSign;
+        double yaw   = Vector3D.Dot(desiredWorldAngVel, g.WorldMatrix.Up)     * YawSign;
+        double roll  = Vector3D.Dot(desiredWorldAngVel, g.WorldMatrix.Forward) * RollSign;
+
+        g.Pitch = (float)MathHelper.Clamp(pitch, -1f, 1f);
+        g.Yaw   = (float)MathHelper.Clamp(yaw,   -1f, 1f);
+        g.Roll  = (float)MathHelper.Clamp(roll,  -1f, 1f);
+    }
+}
+
+private void HandleLevel()
+{
+    var rc = GetPrimaryController();
+    if (rc == null) { Reply("ERR", "No hay cabina o control remoto operativo"); return; }
+
+    Vector3D grav = rc.GetNaturalGravity();
+    if (grav.LengthSquared() < 0.01)
+    {
+        Reply("ERR", "No hay gravedad planetaria detectada para alinear");
+        return;
+    }
+
+    ReleaseDockingAndGear();
+    foreach (var g in Gyros()) { g.Enabled = true; }
+    _fixedForward = rc.WorldMatrix.Forward;
+    _autoTicks = 0;
+    _autoMode = "LEVEL";
+    Reply("OK", "Nivelando la nave respecto a la gravedad");
+}
+
+private double ParseD(string s, double fallback = 0.0)
+{
+    double v;
+    return double.TryParse(s, System.Globalization.NumberStyles.Float, _inv, out v) ? v : fallback;
+}
+
+private void HandleDock(string[] p)
+{
+    if (p.Length < 11) { Reply("ERR", "DOCK incompleto"); return; }
+    _dockTargetName = p[1];
+    // Usar double (64 bits) para evitar errores de redondeo de metros en coordenadas grandes
+    _dockTargetPos = new Vector3D(ParseD(p[2]), ParseD(p[3]), ParseD(p[4]));
+    _dockTargetForward = Vector3D.Normalize(new Vector3D(ParseD(p[5]), ParseD(p[6]), ParseD(p[7])));
+    _dockTargetUp = Vector3D.Normalize(new Vector3D(ParseD(p[8]), ParseD(p[9]), ParseD(p[10])));
+
+    var myConn = GetPrimaryConnector();
+    if (myConn == null) { Reply("ERR", "Esta nave no tiene un conector operativo"); return; }
+
+    myConn.Enabled = true;
+    foreach (var t in Thrusters()) { t.Enabled = true; t.ThrustOverridePercentage = 0f; }
+    foreach (var g in Gyros()) { g.Enabled = true; }
+
+    EnableCollisionSensors();
+    var rc = GetPrimaryController();
+    if (rc != null) rc.DampenersOverride = true;
+    var remote = rc as IMyRemoteControl;
+    if (remote != null) remote.SetAutoPilotEnabled(false);
+
+    _dockPhase = 0;
+    _autoMode = "DOCK";
+    Reply("OK", $"Iniciando acoplamiento con '{_dockTargetName}' (velocidad segura y anticolisión)");
+}
+
+private IMyShipController GetPrimaryController()
+{
+    var list = new List<IMyShipController>();
+    GridTerminalSystem.GetBlocksOfType<IMyShipController>(list, b => Me.IsSameConstructAs(b) && b.CanControlShip);
+    foreach (var c in list) if (c.IsUnderControl) return c;
+    foreach (var c in list) if (c.IsMainCockpit) return c;
+    // Preferir cabinas físicas (IMyCockpit) antes que un RemoteControl que pudo colocarse girado
+    foreach (var c in list) if (c is IMyCockpit) return c;
+    return list.Count > 0 ? list[0] : null;
+}
+
+private void EnableCollisionSensors()
+{
+    var rc = GetPrimaryController();
+    bool inPlanetGravity = rc != null && rc.GetNaturalGravity().LengthSquared() > 0.01;
+
+    var cams = new List<IMyCameraBlock>();
+    GridTerminalSystem.GetBlocksOfType<IMyCameraBlock>(cams, b => Me.IsSameConstructAs(b) && b.IsFunctional);
+    foreach (var c in cams) c.EnableRaycast = true;
+
+    var sensors = new List<IMySensorBlock>();
+    GridTerminalSystem.GetBlocksOfType<IMySensorBlock>(sensors, b => Me.IsSameConstructAs(b) && b.IsFunctional);
+    foreach (var s in sensors)
+    {
+        s.Enabled = true;
+        s.DetectLargeShips = true;
+        s.DetectSmallShips = true;
+        s.DetectStations = true;
+        s.DetectAsteroids = !inPlanetGravity; // En planetas el suelo voxel dispara falso positivo como asteroide
+        s.DetectSubgrids = false;
+    }
+}
+
+private bool CheckObstacleInDirection(IMyShipController rc, Vector3D moveDir, double scanRangeMeters, out string obstacleName, out bool hasCameraCoverage, bool ignorePlanet = false)
+{
+    obstacleName = "";
+    hasCameraCoverage = false;
+    if (moveDir.LengthSquared() < 0.01) return false;
+    moveDir = Vector3D.Normalize(moveDir);
+
+    // 1. Revisar sensores activos solo si la entidad detectada está delante de la trayectoria
+    var sensors = new List<IMySensorBlock>();
+    GridTerminalSystem.GetBlocksOfType<IMySensorBlock>(sensors, b => Me.IsSameConstructAs(b) && b.IsWorking);
+    foreach (var s in sensors)
+    {
+        hasCameraCoverage = true;
+        if (s.IsActive && !s.LastDetectedEntity.IsEmpty())
+        {
+            var ent = s.LastDetectedEntity;
+            if (ent.EntityId == Me.CubeGrid.EntityId) continue;
+            if (ignorePlanet && ent.Type == MyDetectedEntityType.Planet) continue;
+
+            Vector3D toEnt = ent.Position - rc.GetPosition();
+            if (toEnt.LengthSquared() > 0.1 && Vector3D.Dot(Vector3D.Normalize(toEnt), moveDir) < 0.35)
+                continue; // El objeto está debajo o detrás, no en la dirección a la que nos movemos
+
+            obstacleName = string.IsNullOrEmpty(ent.Name) ? ent.Type.ToString() : ent.Name;
+            return true;
+        }
+    }
+
+    // 2. Revisar cámaras con abanico de 5 rayos
+    var cams = new List<IMyCameraBlock>();
+    GridTerminalSystem.GetBlocksOfType<IMyCameraBlock>(cams, b => Me.IsSameConstructAs(b) && b.IsFunctional);
+    float[] pitchAngles = { 0f, 15f, -15f, 0f, 0f };
+    float[] yawAngles   = { 0f, 0f, 0f, 15f, -15f };
+
+    foreach (var cam in cams)
+    {
+        if (!cam.EnableRaycast) cam.EnableRaycast = true;
+        if (Vector3D.Dot(cam.WorldMatrix.Forward, moveDir) < 0.5) continue;
+        hasCameraCoverage = true;
+
+        for (int r = 0; r < 5; r++)
+        {
+            if (!cam.CanScan(scanRangeMeters)) break;
+            MyDetectedEntityInfo hit = cam.Raycast(scanRangeMeters, pitchAngles[r], yawAngles[r]);
+            if (!hit.IsEmpty() && hit.EntityId != Me.CubeGrid.EntityId && hit.HitPosition.HasValue)
+            {
+                if (ignorePlanet && hit.Type == MyDetectedEntityType.Planet) continue;
+
+                double distToHit = Vector3D.Distance(cam.GetPosition(), hit.HitPosition.Value);
+                if (_autoMode == "DOCK" && _dockPhase == 1 && distToHit < 15.0)
+                    continue;
+
+                obstacleName = string.IsNullOrEmpty(hit.Name) ? hit.Type.ToString() : hit.Name;
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+private void UpdatePrecisionAutopilot()
+{
+    if (_autoMode == "NONE") return;
+
+    var rc = GetPrimaryController();
+    if (rc == null) { _autoMode = "NONE"; return; }
+
+    Vector3D grav = rc.GetNaturalGravity();
+
+    if (_autoMode == "MOVE_REL")
+    {
+        if (grav.LengthSquared() > 0.01)
+            AlignShipToVectors(rc, rc.WorldMatrix.Forward, -Vector3D.Normalize(grav));
+
+        Vector3D toGoal = _moveTargetPos - rc.GetPosition();
+        double dist = toGoal.Length();
+
+        if (dist <= 0.75)
+        {
+            HandleStop();
+            Reply("OK", "Desplazamiento completado. Nave estabilizada en posición.");
+            return;
+        }
+
+        Vector3D moveDir = toGoal / dist;
+        string obs;
+        bool hasCoverage;
+        double scanDist = Math.Min(50.0, dist + 15.0);
+        if (CheckObstacleInDirection(rc, moveDir, scanDist, out obs, out hasCoverage))
+        {
+            HandleStop();
+            Reply("ERR", $"Desplazamiento detenido por seguridad: obstáculo '{obs}' detectado");
+            return;
+        }
+
+        // Si no hay cámara apuntando en la dirección del movimiento, limitar velocidad a 5 m/s por seguridad
+        double maxCruise = hasCoverage ? 15.0 : 5.0;
+        double targetSpeed = dist > 30 ? maxCruise : Math.Max(1.5, dist * 0.4);
+        ApplyPhysicsForceControl(rc, moveDir * targetSpeed, grav);
+    }
+    else if (_autoMode == "LEVEL")
+    {
+        _autoTicks++;
+        if (grav.LengthSquared() < 0.01) { HandleStop(); return; }
+        Vector3D gravDir = Vector3D.Normalize(grav);
+        AlignGearToSurface(rc, GetLandingGearDownDirection(rc), gravDir);
+
+        double angleOff = Vector3D.Dot(rc.WorldMatrix.Up, -gravDir);
+        double angSpeed = rc.GetShipVelocities().AngularVelocity.Length();
+
+        // Nivelada con precisión: error <~0.8° y velocidad angular <~0.57°/s
+        if (angleOff > 0.9999 && angSpeed < 0.01)
+        {
+            HandleStop();
+            Reply("OK", "Nave nivelada respecto a la gravedad y giroscopios liberados.");
+        }
+        else if (_autoTicks > 600) // 10 s a Update1 (60 Hz)
+        {
+            double errDeg = Math.Acos(Math.Max(-1.0, Math.Min(1.0, angleOff))) * 180.0 / Math.PI;
+            HandleStop();
+            if (angleOff > 0.995)
+                Reply("OK", $"Nivelación finalizada (error {errDeg:0.0}°).");
+            else
+                Reply("WARN", $"Nivelación detenida por timeout 10s (error {errDeg:0.0}°). Revisa ganancias PD si persiste.");
+        }
+    }
+    else if (_autoMode == "LAND")
+    {
+        var gears = new List<IMyLandingGear>();
+        GridTerminalSystem.GetBlocksOfType<IMyLandingGear>(gears, b => Me.IsSameConstructAs(b));
+        foreach (var g in gears)
+        {
+            if (g.LockMode == LandingGearMode.ReadyToLock)
+                g.Lock();
+
+            if (g.IsLocked)
+            {
+                HandleStop();
+                Reply("OK", "Aterrizaje completado. Trenes de aterrizaje anclados.");
+                return;
+            }
+        }
+
+        Vector3D gearDir = GetLandingGearDownDirection(rc);
+        Vector3D landDir;
+        Vector3D alignTargetDir;
+        double distToSurface = 40.0;
+
+        if (grav.LengthSquared() >= 0.01)
+        {
+            landDir = Vector3D.Normalize(grav);
+            alignTargetDir = landDir;
+
+            double planetAlt = 100.0;
+            rc.TryGetPlanetElevation(MyPlanetElevation.Surface, out planetAlt);
+
+            Vector3D hitPt;
+            double rayDist;
+            Vector3D surfNormal = MeasureSurfaceNormal(landDir, 80.0, out rayDist, out hitPt);
+            double blockDist = rayDist < 80.0 ? Math.Max(0.5, rayDist - 2.0) : double.MaxValue;
+            distToSurface = Math.Min(planetAlt, blockDist);
+
+            // Si estamos cerca (<25 m) y detectamos la pendiente de la cuesta (<= 35°), alinear trenes con la cuesta
+            if (distToSurface < 25.0 && surfNormal.LengthSquared() > 0.5)
+            {
+                double slopeCos = Vector3D.Dot(surfNormal, -landDir);
+                if (slopeCos > 0.82) // Máximo ~35° de inclinación
+                    alignTargetDir = -surfNormal;
+            }
+
+            AlignGearToSurface(rc, gearDir, alignTargetDir);
+        }
+        else
+        {
+            if (!_hasZeroGLandTarget) { HandleStop(); return; }
+            Vector3D toSurface = _landSurfacePoint - rc.GetPosition();
+            double rawDist = toSurface.Length();
+            landDir = rawDist > 0.1 ? (toSurface / rawDist) : _landApproachDir;
+            alignTargetDir = landDir;
+
+            Vector3D hitPt;
+            double rayDist;
+            Vector3D surfNormal = MeasureSurfaceNormal(gearDir, 150.0, out rayDist, out hitPt);
+            if (rayDist < 150.0)
+            {
+                _landSurfacePoint = hitPt;
+                distToSurface = Math.Max(0.5, rayDist - 2.0);
+                if (surfNormal.LengthSquared() > 0.5)
+                    alignTargetDir = -surfNormal;
+            }
+            else
+            {
+                distToSurface = Math.Max(0.5, rawDist - 2.5);
+            }
+
+            AlignGearToSurface(rc, gearDir, alignTargetDir);
+        }
+
+        double alignment = Vector3D.Dot(gearDir, alignTargetDir);
+        double targetSpeed = alignment < 0.96
+            ? 0.0
+            : (distToSurface > 40 ? 6.0 : (distToSurface > 15 ? 2.5 : (distToSurface > 5 ? 1.2 : 0.6)));
+
+        ApplyPhysicsForceControl(rc, landDir * targetSpeed, grav);
+        double angSpeed = rc.GetShipVelocities().AngularVelocity.Length();
+        if (alignment > 0.999 && angSpeed < 0.02)
+        {
+            foreach (var g in Gyros()) g.GyroOverride = false;
+        }
+    }
+    else if (_autoMode == "DOCK")
+    {
+        var myConn = GetPrimaryConnector();
+        if (myConn == null) { HandleStop(); return; }
+
+        if (myConn.Status == MyShipConnectorStatus.Connected)
+        {
+            HandleStop();
+            Reply("OK", $"Acoplamiento completado con '{_dockTargetName}'.");
+            return;
+        }
+        if (myConn.Status == MyShipConnectorStatus.Connectable)
+        {
+            myConn.Connect();
+            if (myConn.Status == MyShipConnectorStatus.Connected)
+            {
+                HandleStop();
+                Reply("OK", $"Acoplamiento completado con '{_dockTargetName}'.");
+                return;
+            }
+        }
+
+        Vector3D desiredConnForward = -_dockTargetForward;
+        AlignBlockToVectors(myConn, desiredConnForward, _dockTargetUp);
+
+        double offset = _dockPhase == 0 ? 14.0 : 0.35;
+        Vector3D goalPos = _dockTargetPos + (_dockTargetForward * offset);
+        Vector3D toGoal = goalPos - myConn.GetPosition();
+        double dist = toGoal.Length();
+
+        if (_dockPhase == 0 && dist < 1.5)
+            _dockPhase = 1;
+
+        Vector3D moveDir = dist > 0.01 ? (toGoal / dist) : desiredConnForward;
+        string obs;
+        bool hasCoverage;
+        double checkDist = _dockPhase == 0 ? 45.0 : 8.0;
+        if (CheckObstacleInDirection(rc, moveDir, checkDist, out obs, out hasCoverage))
+        {
+            HandleStop();
+            Reply("ERR", $"Acoplamiento abortado por seguridad: obstáculo detectado ('{obs}')");
+            return;
+        }
+
+        double maxSpeed = _dockPhase == 0 ? Math.Min(hasCoverage ? 8.0 : 4.0, dist * 0.45) : Math.Min(1.5, Math.Max(0.5, dist * 0.7));
+        Vector3D desiredVel = dist > 0.05 ? moveDir * maxSpeed : Vector3D.Zero;
+        ApplyPhysicsForceControl(rc, desiredVel, grav);
+    }
+}
+
+private void ApplyPhysicsForceControl(IMyShipController rc, Vector3D desiredVel, Vector3D grav)
+{
+    double mass = rc.CalculateShipMass().PhysicalMass;
+    if (mass <= 1.0) mass = 1000.0;
+
+    Vector3D currentVel = rc.GetShipVelocities().LinearVelocity;
+    Vector3D velError = desiredVel - currentVel;
+
+    // Fuerza total deseada en Newtons: F = m * (a_correccion - g)
+    Vector3D desiredAccel = (velError * 2.2) - grav;
+    Vector3D requiredForce = desiredAccel * mass;
+
+    var allThrusters = Thrusters();
+    foreach (var t in allThrusters)
+    {
+        Vector3D pushDir = t.WorldMatrix.Backward;
+        double fProj = Vector3D.Dot(requiredForce, pushDir);
+        if (fProj <= 10.0)
+        {
+            t.ThrustOverridePercentage = 0f;
+            continue;
+        }
+
+        double totalDirThrust = 0.0;
+        foreach (var other in allThrusters)
+        {
+            if (Vector3D.Dot(other.WorldMatrix.Backward, pushDir) > 0.9)
+                totalDirThrust += other.MaxEffectiveThrust;
+        }
+
+        if (totalDirThrust > 1.0)
+            t.ThrustOverridePercentage = (float)MathHelper.Clamp(fProj / totalDirThrust, 0.01, 1.0);
+        else
+            t.ThrustOverridePercentage = 0f;
+    }
+}
+
+private void ReleaseDockingAndGear()
+{
+    var connectors = new List<IMyShipConnector>();
+    GridTerminalSystem.GetBlocksOfType<IMyShipConnector>(connectors, b => Me.IsSameConstructAs(b));
+    foreach (var c in connectors)
+    {
+        if (c.Status == MyShipConnectorStatus.Connected)
+            c.Disconnect();
+    }
+
+    var gears = new List<IMyLandingGear>();
+    GridTerminalSystem.GetBlocksOfType<IMyLandingGear>(gears, b => Me.IsSameConstructAs(b));
+    foreach (var g in gears)
+    {
+        g.AutoLock = false;
+        if (g.IsLocked)
+            g.Unlock();
+    }
+
+    // Quitar modo reserva (Stockpile) de tanques H2 para que los propulsores tengan combustible
+    var tanks = new List<IMyGasTank>();
+    GridTerminalSystem.GetBlocksOfType<IMyGasTank>(tanks, b => Me.IsSameConstructAs(b));
+    foreach (var t in tanks)
+    {
+        if (t.Stockpile)
+            t.Stockpile = false;
+    }
 }
 
 private void HandleStop()
@@ -175,10 +966,15 @@ private void HandleStop()
         g.Roll = 0f;
     }
 
+    _autoMode = "NONE";
+
     var ships = new List<IMyShipController>();
     GridTerminalSystem.GetBlocksOfType<IMyShipController>(ships, b => Me.IsSameConstructAs(b));
     foreach (var s in ships) s.DampenersOverride = true;
 
+    var remotes = new List<IMyRemoteControl>();
+    GridTerminalSystem.GetBlocksOfType<IMyRemoteControl>(remotes, b => Me.IsSameConstructAs(b));
+    foreach (var r in remotes) r.SetAutoPilotEnabled(false);
     Reply("OK", "Nave detenida e inercia activada");
 }
 
@@ -214,6 +1010,7 @@ private MatrixD GetReferenceOrientation()
 
 private void HandleThrust(string[] p)
 {
+    ReleaseDockingAndGear();
     if (p.Length < 3) { Reply("ERR", "THRUST incompleto"); return; }
     string axis = p[1].ToLowerInvariant();
     float value = Math.Abs(ParseF(p[2]));
@@ -262,6 +1059,7 @@ private void HandleGyro(string[] p)
 
     foreach (var g in gyros)
     {
+        g.Enabled = true;
         g.GyroOverride = true;
         g.Pitch = pitch;
         g.Yaw   = yaw;

@@ -314,6 +314,121 @@ namespace ClientPlugin
                         break;
                     }
 
+                    case "NAVIGATE":
+                    {
+                        var destName = Extract(a, "name");
+                        if (string.IsNullOrEmpty(destName) || destName == "0") destName = "Destino";
+                        var xStr = Extract(a, "x");
+                        var yStr = Extract(a, "y");
+                        var zStr = Extract(a, "z");
+                        var speedStr = Extract(a, "speed");
+                        if (string.IsNullOrEmpty(speedStr) || speedStr == "0") speedStr = "100";
+
+                        var distStr = Extract(a, "distance");
+                        double standoff = 0.0;
+                        bool hasCustomDist = double.TryParse(distStr, System.Globalization.NumberStyles.Float,
+                            System.Globalization.CultureInfo.InvariantCulture, out double parsedDist) && parsedDist > 0;
+
+                        if (hasCustomDist)
+                        {
+                            standoff = parsedDist;
+                        }
+                        else
+                        {
+                            string ordLower = RemoveAccents((_lastOrderText ?? "").ToLowerInvariant());
+                            if (!ordLower.Contains("gps"))
+                                standoff = 150.0;
+                        }
+
+                        // Si la orden original traía un GPS copiado del juego (GPS:Nombre:X:Y:Z:#Color:), extraerlo exacto
+                        if (!string.IsNullOrEmpty(_lastOrderText))
+                        {
+                            var gpsMatch = System.Text.RegularExpressions.Regex.Match(
+                                _lastOrderText, @"GPS:([^:]+):([-\d.]+):([-\d.]+):([-\d.]+):");
+                            if (gpsMatch.Success)
+                            {
+                                destName = gpsMatch.Groups[1].Value.Trim();
+                                xStr = gpsMatch.Groups[2].Value;
+                                yStr = gpsMatch.Groups[3].Value;
+                                zStr = gpsMatch.Groups[4].Value;
+                                if (!hasCustomDist) standoff = 0.0;
+                            }
+                        }
+
+                        if (double.TryParse(xStr, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double tx) &&
+                            double.TryParse(yStr, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double ty) &&
+                            double.TryParse(zStr, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double tz))
+                        {
+                            var targetPos = new VRageMath.Vector3D(tx, ty, tz);
+                            if (standoff > 0.0 && grid != null)
+                            {
+                                var origin = grid.WorldMatrix.Translation;
+                                var dir = targetPos - origin;
+                                double totalDist = dir.Length();
+                                if (totalDist > standoff)
+                                    targetPos = targetPos - (dir / totalDist) * standoff;
+                            }
+
+                            string safeName = destName.Replace("|", " ").Replace(";", " ");
+                            string fx = targetPos.X.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
+                            string fy = targetPos.Y.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
+                            string fz = targetPos.Z.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
+                            AddUniqueCommand($"NAVIGATE|{safeName}|{fx}|{fy}|{fz}|{speedStr}|{standoff:0}");
+                        }
+                        else
+                        {
+                            localFeedback.Add($"ERR|No encontré coordenadas válidas para '{destName}'. Verifica tus marcadores GPS, balizas o antenas.");
+                        }
+                        break;
+                    }
+
+                    case "LEVEL":
+                        AddUniqueCommand("LEVEL");
+                        break;
+
+                    case "LAND":
+                    {
+                        AddUniqueCommand("LAND");
+                        break;
+                    }
+
+                    case "DOCK":
+                    {
+                        var targetQuery = Extract(a, "target");
+                        if (string.IsNullOrEmpty(targetQuery) || targetQuery == "0")
+                            targetQuery = Extract(a, "name");
+
+                        var connInfo = FindNearestDockableConnector(grid, targetQuery);
+                        if (connInfo == null)
+                        {
+                            localFeedback.Add($"ERR|No encontré ningún conector libre disponible{(string.IsNullOrEmpty(targetQuery) || targetQuery == "0" ? "" : $" en '{targetQuery}'")}.");
+                        }
+                        else
+                        {
+                            var (cName, pos, fwd, up) = connInfo.Value;
+                            var inv = System.Globalization.CultureInfo.InvariantCulture;
+                            string safeName = cName.Replace("|", " ").Replace(";", " ");
+                            AddUniqueCommand(
+                                $"DOCK|{safeName}|" +
+                                $"{pos.X.ToString("0.###", inv)}|{pos.Y.ToString("0.###", inv)}|{pos.Z.ToString("0.###", inv)}|" +
+                                $"{fwd.X.ToString("0.###", inv)}|{fwd.Y.ToString("0.###", inv)}|{fwd.Z.ToString("0.###", inv)}|" +
+                                $"{up.X.ToString("0.###", inv)}|{up.Y.ToString("0.###", inv)}|{up.Z.ToString("0.###", inv)}");
+                        }
+                        break;
+                    }
+
+                    case "MOVE_REL":
+                    {
+                        var axis = Extract(a, "axis");
+                        var metersStr = Extract(a, "meters");
+                        if (string.IsNullOrEmpty(metersStr) || metersStr == "0")
+                            metersStr = Extract(a, "distance");
+                        if (string.IsNullOrEmpty(metersStr) || metersStr == "0")
+                            metersStr = "20";
+                        AddUniqueCommand($"MOVE_REL|{axis}|{metersStr}");
+                        break;
+                    }
+
                     case "PRODUCE":
                     {
                         var resolved = ResolveTarget(Extract(a, "block"));
@@ -441,6 +556,12 @@ namespace ClientPlugin
                     case "THRUST":
                     {
                         var axis = Extract(a, "axis");
+                        var metersStr = Extract(a, "meters");
+                        if (float.TryParse(metersStr, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float m) && m > 0f)
+                        {
+                            AddUniqueCommand($"MOVE_REL|{axis}|{metersStr}");
+                            break;
+                        }
                         var value = ClampPropertyValue("ThrustOverridePercentage", Extract(a, "value"));
                         AddUniqueCommand($"THRUST|{axis}|{value}");
                         break;
@@ -1474,6 +1595,48 @@ namespace ClientPlugin
                 }
             }
             return false;
+        }
+
+        private static (string name, VRageMath.Vector3D pos, VRageMath.Vector3D fwd, VRageMath.Vector3D up)?
+            FindNearestDockableConnector(MyCubeGrid myGrid, string query, double maxRange = 2500.0)
+        {
+            var myPos = myGrid.WorldMatrix.Translation;
+            string q = NormalizeForMatch(query ?? "");
+            if (q == "0" || q == "auto") q = "";
+
+            var candidates = new List<(double dist, string name, VRageMath.Vector3D pos, VRageMath.Vector3D fwd, VRageMath.Vector3D up)>();
+            long playerId = Sandbox.Game.World.MySession.Static?.LocalPlayerId ?? 0;
+
+            foreach (var ent in Sandbox.Game.Entities.MyEntities.GetEntities())
+            {
+                if (!(ent is MyCubeGrid otherGrid) || otherGrid == myGrid) continue;
+                // Evitar subgrillas mecánicas de nuestra propia nave
+                if (MyCubeGridGroups.Static?.Mechanical?.GetGroup(myGrid)?.Nodes.Any(n => n.NodeData == otherGrid) == true)
+                    continue;
+
+                string gridNorm = NormalizeForMatch(otherGrid.DisplayName);
+                foreach (var b in otherGrid.GetFatBlocks<MyCubeBlock>())
+                {
+                    if (!(b is IMyShipConnector conn) || !conn.IsWorking) continue;
+                    if (conn.Status == MyShipConnectorStatus.Connected) continue; // Ya ocupado
+
+                    var rel = b.GetUserRelationToOwner(playerId);
+                    if (rel == VRage.Game.MyRelationsBetweenPlayerAndBlock.Enemies) continue;
+
+                    string cName = string.IsNullOrEmpty(conn.CustomName) ? otherGrid.DisplayName : $"{otherGrid.DisplayName} - {conn.CustomName}";
+                    string cNorm = NormalizeForMatch(cName);
+                    if (!string.IsNullOrEmpty(q) && !cNorm.Contains(q) && !gridNorm.Contains(q))
+                        continue;
+
+                    double dist = VRageMath.Vector3D.Distance(myPos, conn.WorldMatrix.Translation);
+                    if (dist <= maxRange)
+                        candidates.Add((dist, cName, conn.WorldMatrix.Translation, conn.WorldMatrix.Forward, conn.WorldMatrix.Up));
+                }
+            }
+
+            if (candidates.Count == 0) return null;
+            var best = candidates.OrderBy(c => c.dist).First();
+            return (best.name, best.pos, best.fwd, best.up);
         }
     }
 }

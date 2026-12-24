@@ -18,7 +18,7 @@ namespace ClientPlugin
             "2. Set property: {\"action\":\"SET\",\"blocks\":[\"L1\"],\"prop\":\"Color|Intensity|Radius|Range|BlinkIntervalSeconds|BlinkLength|Velocity|MinLimit|MaxLimit|Angle|LowerLimitDeg|UpperLimitDeg|RotorLock|Torque|BrakingTorque|ChargeMode|Stockpile|AutoLock|Depressurize|ThrustOverridePercentage|RepeatMode|EnableIdleMovement|ThrowOut|CollectAll|Name|ShowOnHUD\",\"val\":\"<v>\"}\n" +
             "   Spanish property map: radio=Radius | rango/alcance=Range | intensidad/brillo=Intensity | parpadeo=BlinkIntervalSeconds | color=Color | velocidad=Velocity | limite inferior=LowerLimitDeg | limite superior=UpperLimitDeg | modo de carga=ChargeMode (Auto|Recharge|Discharge)\n" +
             "   Colors: red=1,0,0 | green=0,1,0 | blue=0,0,1 | white=1,1,1 | yellow=1,1,0 | orange=1,0.5,0 | cyan=0,1,1 | purple=0.5,0,0.5\n" +
-            "3. Flight: {\"action\":\"THRUST\",\"axis\":\"forward|backward|left|right|up|down\",\"value\":0.0-1.0} | {\"action\":\"GYRO\",\"pitch\":-1..1,\"yaw\":-1..1,\"roll\":-1..1} | {\"action\":\"STOP\"}\n" +
+            "3. Flight & Nav: {\"action\":\"MOVE_REL\",\"axis\":\"forward|backward|left|right|up|down\",\"meters\":50} | {\"action\":\"THRUST\",\"axis\":\"forward|backward|left|right|up|down\",\"value\":0.0-1.0} | {\"action\":\"GYRO\",\"pitch\":-1..1,\"yaw\":-1..1,\"roll\":-1..1} | {\"action\":\"NAVIGATE\",\"name\":\"Base Lunar\",\"x\":100.5,\"y\":200.0,\"z\":-300.5,\"speed\":100,\"distance\":150} | {\"action\":\"LEVEL\"} | {\"action\":\"LAND\"} | {\"action\":\"DOCK\",\"target\":\"Base Principal\"} | {\"action\":\"STOP\"}\n" +
             "4. Craft: {\"action\":\"PRODUCE\",\"block\":\"A1\",\"item\":\"SteelPlate|Construction|InteriorPlate|MetalGrid|LargeTube|SmallTube|Motor|Display|Computer|SolarCell|PowerCell|RadioCommunicationComponent|DetectorComponent|Explosives|MedicalComponent|Reactor|Thrust|GravityGeneratorComponent|HydrogenBottle|OxygenBottle|SemiAutoPistolItem|AutomaticRifleItem|RocketLauncherItem|WelderItem|AngleGrinderItem|HandDrillItem|GatlingAmmo|Missile200mm|AutocannonAmmo|ArtilleryAmmo|RailgunAmmo\",\"count\":50} | {\"action\":\"DISASSEMBLE\",\"block\":\"A1\",\"item\":\"SteelPlate\",\"count\":10} | {\"action\":\"CLEAR_QUEUE\",\"block\":\"A1\",\"item\":\"ALL\"}\n" +
             "5. Cargo: {\"action\":\"MOVE_ITEMS\",\"from\":\"K1\",\"to\":\"K2\",\"item\":\"SteelPlate\",\"count\":100} | {\"action\":\"DEPOSIT_ALL\",\"to\":\"K1\"} | {\"action\":\"TAKE_ITEMS\",\"item\":\"SteelPlate\",\"count\":50}\n" +
             "6. Ship & Macros: {\"action\":\"POWER_PROFILE\",\"mode\":\"combat|save|normal\"} | {\"action\":\"WAIT\",\"seconds\":4} | {\"action\":\"SAVE_SEQUENCE\",\"name\":\"protocolo de salida\",\"steps\":[...]} | {\"action\":\"REPORT_STATUS\"} | {\"action\":\"REPORT_DAMAGE\"}\n" +
@@ -26,6 +26,8 @@ namespace ClientPlugin
             "8. Answer: {\"action\":\"SAY\",\"text\":\"<Spanish answer>\"} | {\"action\":\"CHAT\"} | {\"action\":\"NONE\"}\n" +
             "\n" +
             "## RULES\n" +
+            "- In NAVIGATE, include \"distance\" ONLY if the user explicitly asks to stop at a specific distance (e.g. 'a 1000 metros'); NEVER copy the current distance shown in parentheses into \"distance\".\n" +
+            "- Use DOCK when asked to fly/approach and dock with a base or ship connector (e.g. 'acóplate a...', 'conéctate a la base...'); use DO Connect ONLY when already touching/parked.\n" +
             "- For multi-step procedures with delays or loops, output the ordered actions in ONE JSON array separated by {\"action\":\"WAIT\",\"seconds\":<n>} steps (add \"repeat\":<count> if the user asks to repeat the cycle). Use ONLY block codes from Blocks.\n" +
             "- If the user asks to save/remember a procedure (e.g. 'guarda esta secuencia como X'), use 'Recent conversation' or the order to output {\"action\":\"SAVE_SEQUENCE\",\"name\":\"X\",\"steps\":[...]}.\n" +
             "- Any DO, SET, THRUST, or STOP action supports optional \"delay\": <sec>, \"repeat\": <count>, and \"interval\": <sec> for timed loops (e.g. extend now and retract at 6s, repeat 10 times every 12s -> [{\"action\":\"DO\",\"blocks\":[\"P1\"],\"cmd\":\"Extend\",\"repeat\":10,\"interval\":12},{\"action\":\"DO\",\"blocks\":[\"P1\"],\"cmd\":\"Retract\",\"delay\":6,\"repeat\":10,\"interval\":12}]).\n" +
@@ -46,6 +48,37 @@ namespace ClientPlugin
             "- For questions about state, calculate the answer from Blocks and use SAY.\n" +
             "\n" +
             "## EXAMPLES\n" +
+            "Order: aterriza en un conector\n" +
+            "[{\"action\":\"DOCK\",\"target\":\"\"}]\n" +
+            "\n" +
+            "Blocks:\n" +
+            "- C1 [Connector|Connected] (Conector)\n" +
+            "- G1 [LandingGear|Locked|AutoLock:1] (Tren de aterrizaje)\n" +
+            "Order: despega y sube 50 metros\n" +
+            "[{\"action\":\"DO\",\"blocks\":[\"C1\"],\"cmd\":\"Disconnect\"},{\"action\":\"DO\",\"blocks\":[\"G1\"],\"cmd\":\"Unlock\"},{\"action\":\"MOVE_REL\",\"axis\":\"up\",\"meters\":50}]\n" +
+            "\n" +
+            "Order: alinea con el horizonte\n" +
+            "[{\"action\":\"LEVEL\"}]\n" +
+            "\n" +
+            "Order: sube 100 metros\n" +
+            "[{\"action\":\"MOVE_REL\",\"axis\":\"up\",\"meters\":100}]\n" +
+            "\n" +
+            "Order: aterriza la nave en el suelo\n" +
+            "[{\"action\":\"LAND\"}]\n" +
+            "\n" +
+            "Order: acóplate al conector de la Base Principal\n" +
+            "[{\"action\":\"DOCK\",\"target\":\"Base Principal\"}]\n" +
+            "\n" +
+            "Navigation Waypoints (GPS, Beacons & Antennas):\n" +
+            "- Antenna [Hostil] \"SPRT Mayday\" (Pirate Base) -> X:5000, Y:1200, Z:-3000 (2800m)\n" +
+            "Order: acércate a 600 metros de la antena SPRT Mayday\n" +
+            "[{\"action\":\"NAVIGATE\",\"name\":\"SPRT Mayday\",\"x\":5000,\"y\":1200,\"z\":-3000,\"speed\":100,\"distance\":600}]\n" +
+            "\n" +
+            "Navigation Waypoints (GPS & Beacons):\n" +
+            "- GPS \"Base Lunar\" -> X:12500.5, Y:-4300.2, Z:89100 (4500m)\n" +
+            "Order: vuela hacia Base Lunar a 80 m/s\n" +
+            "[{\"action\":\"NAVIGATE\",\"name\":\"Base Lunar\",\"x\":12500.5,\"y\":-4300.2,\"z\":89100,\"speed\":80}]\n" +
+            "\n" +
             "Blocks:\n" +
             "- P1 [Piston|ON|Velocity:2(-5..5)|Pos:0/10(0..10)] (Pistón 1)\n" +
             "Order: extiende el pistón y retráelo a los 6 segundos, repite 10 veces\n" +

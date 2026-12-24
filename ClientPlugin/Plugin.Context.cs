@@ -288,6 +288,9 @@ namespace ClientPlugin
                     sb.AppendLine($"- ... ({allBlocks.Count - selected.Count} more)");
             }
 
+            string navContext = BuildNavigationContext(grid, order);
+            if (!string.IsNullOrEmpty(navContext))
+                sb.Append(navContext);
             return sb.ToString();
         }
 
@@ -492,6 +495,7 @@ namespace ClientPlugin
             float batCur = 0f, batMax = 0f, powOut = 0f, powMax = 0f, powIn = 0f;
             double h2Cur = 0, h2Cap = 0, o2Cur = 0, o2Cap = 0;
             int damaged = 0;
+            MyCubeGrid mainGrid = allBlocks.Count > 0 ? allBlocks[0].CubeGrid : null;
 
             foreach (var b in allBlocks)
             {
@@ -522,6 +526,15 @@ namespace ClientPlugin
             if (h2Cap > 0) tok.Add($"H2:{(h2Cur / h2Cap * 100.0):0}%");
             if (o2Cap > 0) tok.Add($"O2:{(o2Cur / o2Cap * 100.0):0}%");
             tok.Add($"Dmg:{damaged}");
+            if (mainGrid != null && !mainGrid.IsStatic && mainGrid.Physics != null)
+            {
+                float massTons = mainGrid.Physics.Mass / 1000f;
+                float speed = mainGrid.Physics.LinearVelocity.Length();
+                float gravG = mainGrid.Physics.Gravity.Length() / 9.81f;
+                tok.Add($"Mass:{massTons:0}t");
+                tok.Add($"Spd:{speed:0.#}m/s");
+                if (gravG > 0.02f) tok.Add($"Grav:{gravG:0.##}G");
+            }
             return $"- GridSummary [{string.Join("|", tok)}]";
         }
 
@@ -1013,6 +1026,113 @@ namespace ClientPlugin
             }
 
             return sb.ToString().TrimEnd();
+        }
+
+        private static string BuildNavigationContext(MyCubeGrid grid, string order)
+        {
+            if (string.IsNullOrWhiteSpace(order)) return "";
+            string lower = RemoveAccents(order.ToLowerInvariant());
+            bool asksNav = lower.Contains("gps:") || lower.Contains("navega") || lower.Contains("vuela") ||
+                           lower.Contains("dirigete") || lower.Contains("rumbo") || lower.Contains("piloto") ||
+                           lower.Contains("marcador") || lower.Contains("baliza") || lower.Contains("antena") ||
+                           lower.Contains("coordenada") || lower.Contains("llevame") || lower.Contains("hasta ") ||
+                           lower.Contains("ir a ") || lower.Contains("ve a ") || lower.Contains("ve hacia") ||
+                           lower.Contains("acercate") || lower.Contains("senal");
+            if (!asksNav) return "";
+
+            var sb = new StringBuilder();
+            var playerPos = grid != null ? grid.WorldMatrix.Translation : VRageMath.Vector3D.Zero;
+            var waypoints = new List<(double dist, string line)>();
+
+            // 1. Marcadores GPS del jugador
+            try
+            {
+                long playerId = Sandbox.Game.World.MySession.Static?.LocalPlayerId ?? 0;
+                if (playerId != 0 && Sandbox.ModAPI.MyAPIGateway.Session?.GPS != null)
+                {
+                    var gpsList = Sandbox.ModAPI.MyAPIGateway.Session.GPS.GetGpsList(playerId);
+                    if (gpsList != null)
+                    {
+                        foreach (var g in gpsList)
+                        {
+                            if (g == null) continue;
+                            double d = VRageMath.Vector3D.Distance(playerPos, g.Coords);
+                            waypoints.Add((d, $"- GPS \"{g.Name}\" -> X:{g.Coords.X:0.##}, Y:{g.Coords.Y:0.##}, Z:{g.Coords.Z:0.##} ({d:0}m)"));
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            // 2. Balizas y Antenas activas en el mundo (incluye señales de facciones/encuentros hasta 50 km)
+            try
+            {
+                long localPlayerId = Sandbox.Game.World.MySession.Static?.LocalPlayerId ?? 0;
+                foreach (var ent in MyEntities.GetEntities())
+                {
+                    if (ent is MyCubeGrid otherGrid && otherGrid != grid)
+                    {
+                        foreach (var b in otherGrid.GetFatBlocks<MyCubeBlock>())
+                        {
+                            if (b is IMyBeacon beacon && beacon.IsFunctional)
+                            {
+                                double d = VRageMath.Vector3D.Distance(playerPos, beacon.WorldMatrix.Translation);
+                                double maxRange = beacon.Radius > 1f ? Math.Max(beacon.Radius, 10000.0) : 50000.0;
+                                if (d <= maxRange)
+                                {
+                                    string bName = string.IsNullOrEmpty(beacon.CustomName) ? otherGrid.DisplayName : beacon.CustomName;
+                                    string rel = GetRelationTag(b.GetUserRelationToOwner(localPlayerId));
+                                    var pos = beacon.WorldMatrix.Translation;
+                                    waypoints.Add((d, $"- Beacon [{rel}] \"{bName}\" ({otherGrid.DisplayName}) -> X:{pos.X:0.##}, Y:{pos.Y:0.##}, Z:{pos.Z:0.##} ({d:0}m)"));
+                                }
+                            }
+                            else if (b is IMyRadioAntenna antenna && antenna.IsFunctional)
+                            {
+                                double d = VRageMath.Vector3D.Distance(playerPos, antenna.WorldMatrix.Translation);
+                                double maxRange = antenna.Radius > 1f ? Math.Max(antenna.Radius, 10000.0) : 50000.0;
+                                if (d <= maxRange)
+                                {
+                                    string aName = string.IsNullOrEmpty(antenna.CustomName) ? otherGrid.DisplayName : antenna.CustomName;
+                                    string rel = GetRelationTag(b.GetUserRelationToOwner(localPlayerId));
+                                    var pos = antenna.WorldMatrix.Translation;
+                                    waypoints.Add((d, $"- Antenna [{rel}] \"{aName}\" ({otherGrid.DisplayName}) -> X:{pos.X:0.##}, Y:{pos.Y:0.##}, Z:{pos.Z:0.##} ({d:0}m)"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            if (waypoints.Count == 0) return "";
+
+            sb.AppendLine("Navigation Waypoints (GPS, Beacons & Antennas):");
+            foreach (var w in waypoints.OrderBy(x => x.dist).Take(25))
+                sb.AppendLine(w.line);
+
+            return sb.ToString();
+        }
+
+        private static string GetRelationTag(VRage.Game.MyRelationsBetweenPlayerAndBlock rel)
+        {
+            switch (rel)
+            {
+                case VRage.Game.MyRelationsBetweenPlayerAndBlock.Owner:
+                case VRage.Game.MyRelationsBetweenPlayerAndBlock.FactionShare:
+                    return "Aliada";
+                case VRage.Game.MyRelationsBetweenPlayerAndBlock.Enemies:
+                    return "Hostil";
+                default:
+                    return "Neutral";
+            }
+        }
+
+        private static VRageMath.Vector3D GetSafeApproachCoords(VRageMath.Vector3D origin, VRageMath.Vector3D target, double standoffMeters = 150.0)
+        {
+            var dir = target - origin;
+            double dist = dir.Length();
+            if (dist <= standoffMeters) return origin;
+            return target - (dir / dist) * standoffMeters;
         }
     }
 }
