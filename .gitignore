@@ -382,3 +382,23 @@ models/
 *.onnx.data
 *.log
 models/gguf/*.gguf
+
+# Logs y archivos generados en runtime
+*.log
+info.log
+seai_debug.log
+learned_*.json
+chat_history.json
+
+# Modelos GGUF pesados (descargar aparte)
+models/gguf/*.gguf
+
+# Logs y archivos generados en runtime
+*.log
+info.log
+seai_debug.log
+learned_*.json
+chat_history.json
+
+# Modelos GGUF pesados (descargar aparte)
+models/gguf/*.gguf

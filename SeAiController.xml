@@ -1,8 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <PluginData xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="LocalPlugin">
-  <Id>00000000-0000-0000-0000-000000000000</Id>
-  <FriendlyName>SeAiController</FriendlyName>
+  <Id>SeAiController</Id>
+  <FriendlyName>SE-AI Controller</FriendlyName>
   <Author>Yoshima11</Author>
   <Tooltip>Controlador de naves con IA local (LLamaSharp Vulkan/CUDA) para Space Engineers</Tooltip>
-  <Description>Controlador de naves con IA local (Qwen2.5 GGUF) para Space Engineers usando LLamaSharp 0.30.0 con aceleracion GPU Vulkan.</Description>
+  <Description>Controla naves, bases, producción y navegación en Space Engineers mediante IA local (LLamaSharp GGUF).</Description>
+  <Commit>main</Commit>
+  <SourceDirectories>
+    <Directory>ClientPlugin</Directory>
+  </SourceDirectories>
+  <NuGetReferences>
+    <PackageReference Include="LLamaSharp" Version="0.30.0" />
+    <PackageReference Include="LLamaSharp.Backend.Vulkan" Version="0.30.0" />
+    <PackageReference Include="LLamaSharp.Backend.Cuda12" Version="0.30.0" />
+  </NuGetReferences>
 </PluginData>
+
