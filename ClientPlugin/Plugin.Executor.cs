@@ -104,7 +104,6 @@ namespace ClientPlugin
                     RepeatIntervalSeconds = intervalSec
                 });
 
-                // Disparar el primer paso inmediatamente en este frame
                 ProcessActiveSequences();
                 string repNote = repeatCount > 1 ? $" ({repeatCount} ciclos)" : "";
                 return new List<string> { $"OK|Secuencia dinámica iniciada ({cleanSteps.Count} pasos{repNote})" };
@@ -215,7 +214,6 @@ namespace ClientPlugin
                 var act = GetAction(a);
                 if (act == null) continue;
 
-                // Soporte universal para pasos diferidos simples: {"action":"DO", ..., "delay":4}
                 var delayStr = Extract(a, "delay");
                 if (float.TryParse(delayStr, System.Globalization.NumberStyles.Float,
                     System.Globalization.CultureInfo.InvariantCulture, out float delaySec) && delaySec > 0.05f)
@@ -340,7 +338,6 @@ namespace ClientPlugin
                                 standoff = 150.0;
                         }
 
-                        // Si la orden original traía un GPS copiado del juego (GPS:Nombre:X:Y:Z:#Color:), extraerlo exacto
                         if (!string.IsNullOrEmpty(_lastOrderText))
                         {
                             var gpsMatch = System.Text.RegularExpressions.Regex.Match(
@@ -369,11 +366,15 @@ namespace ClientPlugin
                                     targetPos = targetPos - (dir / totalDist) * standoff;
                             }
 
+                            var altStr = Extract(a, "altitude");
+                            if (string.IsNullOrEmpty(altStr) || altStr == "0") altStr = "500";
+
                             string safeName = destName.Replace("|", " ").Replace(";", " ");
                             string fx = targetPos.X.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
                             string fy = targetPos.Y.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
                             string fz = targetPos.Z.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
-                            AddUniqueCommand($"NAVIGATE|{safeName}|{fx}|{fy}|{fz}|{speedStr}|{standoff:0}");
+                            _currentAutoMode = "NAVIGATE";
+                            AddUniqueCommand($"NAVIGATE|{safeName}|{fx}|{fy}|{fz}|{speedStr}|{standoff:0}|{altStr}");
                         }
                         else
                         {
@@ -382,15 +383,25 @@ namespace ClientPlugin
                         break;
                     }
 
+                    case "SET_NAV":
+                    {
+                        var speedStr = Extract(a, "speed");
+                        if (string.IsNullOrEmpty(speedStr) || speedStr == "0") speedStr = "-1";
+                        var altStr = Extract(a, "altitude");
+                        if (string.IsNullOrEmpty(altStr) || altStr == "0") altStr = "-1";
+                        AddUniqueCommand($"SET_NAV|{speedStr}|{altStr}");
+                        break;
+                    }
+
                     case "LEVEL":
+                        _currentAutoMode = "LEVEL";
                         AddUniqueCommand("LEVEL");
                         break;
 
                     case "LAND":
-                    {
+                        _currentAutoMode = "LAND";
                         AddUniqueCommand("LAND");
                         break;
-                    }
 
                     case "DOCK":
                     {
@@ -401,18 +412,19 @@ namespace ClientPlugin
                         var connInfo = FindNearestDockableConnector(grid, targetQuery);
                         if (connInfo == null)
                         {
-                            localFeedback.Add($"ERR|No encontré ningún conector libre disponible{(string.IsNullOrEmpty(targetQuery) || targetQuery == "0" ? "" : $" en '{targetQuery}'")}.");
+                            localFeedback.Add($"ERR|No encontré ningún conector libre compatible con la orientación de tu nave{(string.IsNullOrEmpty(targetQuery) || targetQuery == "0" ? "" : $" en '{targetQuery}'")}.");
                         }
                         else
                         {
-                            var (cName, pos, fwd, up) = connInfo.Value;
+                            var (cName, tGridId, pos, fwd, up) = connInfo.Value;
                             var inv = System.Globalization.CultureInfo.InvariantCulture;
                             string safeName = cName.Replace("|", " ").Replace(";", " ");
+                            _currentAutoMode = "DOCK";
                             AddUniqueCommand(
                                 $"DOCK|{safeName}|" +
                                 $"{pos.X.ToString("0.###", inv)}|{pos.Y.ToString("0.###", inv)}|{pos.Z.ToString("0.###", inv)}|" +
                                 $"{fwd.X.ToString("0.###", inv)}|{fwd.Y.ToString("0.###", inv)}|{fwd.Z.ToString("0.###", inv)}|" +
-                                $"{up.X.ToString("0.###", inv)}|{up.Y.ToString("0.###", inv)}|{up.Z.ToString("0.###", inv)}");
+                                $"{up.X.ToString("0.###", inv)}|{up.Y.ToString("0.###", inv)}|{up.Z.ToString("0.###", inv)}|{tGridId}");
                         }
                         break;
                     }
@@ -425,6 +437,7 @@ namespace ClientPlugin
                             metersStr = Extract(a, "distance");
                         if (string.IsNullOrEmpty(metersStr) || metersStr == "0")
                             metersStr = "20";
+                        _currentAutoMode = "MOVE_REL";
                         AddUniqueCommand($"MOVE_REL|{axis}|{metersStr}");
                         break;
                     }
@@ -556,13 +569,9 @@ namespace ClientPlugin
                     case "THRUST":
                     {
                         var axis = Extract(a, "axis");
-                        var metersStr = Extract(a, "meters");
-                        if (float.TryParse(metersStr, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float m) && m > 0f)
-                        {
-                            AddUniqueCommand($"MOVE_REL|{axis}|{metersStr}");
-                            break;
-                        }
                         var value = ClampPropertyValue("ThrustOverridePercentage", Extract(a, "value"));
+                        if (_currentAutoMode != "NAVIGATE")
+                            _currentAutoMode = "NONE";
                         AddUniqueCommand($"THRUST|{axis}|{value}");
                         break;
                     }
@@ -577,6 +586,7 @@ namespace ClientPlugin
                     }
 
                     case "STOP":
+                        _currentAutoMode = "NONE";
                         AddUniqueCommand("STOP");
                         _activeSequences.Clear();
                         break;
@@ -677,7 +687,6 @@ namespace ClientPlugin
 
             if (seqName.Contains("despeg") || seqName.Contains("takeoff") || seqName.Contains("launch"))
             {
-                // Paso 0s: Quitar reserva de tanques H2, encender propulsores y reactores
                 foreach (var b in blocks)
                 {
                     var tb = b as IMyTerminalBlock;
@@ -687,7 +696,6 @@ namespace ClientPlugin
                     else if (b is IMyThrust || b is IMyReactor || b is IMyGyro)
                         immediateCmds.Add($"INVOKE_ID|{b.EntityId}|TurnOn");
                 }
-                // Paso +1.5s: Desconectar conectores y desbloquear trenes de aterrizaje
                 foreach (var b in blocks)
                 {
                     if (b is IMyShipConnector)
@@ -695,14 +703,12 @@ namespace ClientPlugin
                     else if (b is IMyLandingGear)
                         DeferCommand(1.5f, $"{{\"action\":\"DO\",\"blocks\":[\"{b.EntityId}\"],\"cmd\":\"Unlock\"}}");
                 }
-                // Paso +2.5s: Impulso suave hacia arriba durante 2s y luego STOP (estabilizar)
                 DeferCommand(2.5f, "{\"action\":\"THRUST\",\"axis\":\"up\",\"value\":0.4}");
                 DeferCommand(4.5f, "{\"action\":\"STOP\"}");
                 localFeedback.Add("OK|Secuencia de despegue iniciada (combustible -> desacoplar -> elevación)");
             }
             else if (seqName.Contains("aterriz") || seqName.Contains("land") || seqName.Contains("dock"))
             {
-                // Paso 0s: Activar AutoLock en trenes de aterrizaje y encender conectores
                 foreach (var b in blocks)
                 {
                     if (b is IMyLandingGear)
@@ -710,7 +716,6 @@ namespace ClientPlugin
                     else if (b is IMyShipConnector)
                         immediateCmds.Add($"INVOKE_ID|{b.EntityId}|TurnOn");
                 }
-                // Paso +1.5s: Intentar bloquear trenes y conectar conectores
                 foreach (var b in blocks)
                 {
                     if (b is IMyLandingGear)
@@ -718,7 +723,6 @@ namespace ClientPlugin
                     else if (b is IMyShipConnector)
                         DeferCommand(1.5f, $"{{\"action\":\"DO\",\"blocks\":[\"{b.EntityId}\"],\"cmd\":\"Connect\"}}");
                 }
-                // Paso +3.0s: Poner tanques H2 en reserva (Stockpile) y detener empuje
                 foreach (var b in blocks)
                 {
                     if (b is IMyGasTank)
@@ -729,7 +733,6 @@ namespace ClientPlugin
             }
             else if (seqName.Contains("abrir") && seqName.Contains("hangar"))
             {
-                // Paso 0s: Despresurizar ventiladores y luces en naranja
                 foreach (var b in blocks)
                 {
                     if (b is IMyAirVent)
@@ -737,7 +740,6 @@ namespace ClientPlugin
                     else if (b is IMyLightingBlock)
                         immediateCmds.Add($"SET_PROP_ID|{b.EntityId}|Color|color|1,0.5,0");
                 }
-                // Paso +4.0s: Abrir compuertas de hangar tras despresurizar
                 foreach (var b in blocks)
                 {
                     if (b is IMyDoor)
@@ -747,13 +749,11 @@ namespace ClientPlugin
             }
             else if (seqName.Contains("cerrar") && seqName.Contains("hangar"))
             {
-                // Paso 0s: Cerrar compuertas
                 foreach (var b in blocks)
                 {
                     if (b is IMyDoor)
                         immediateCmds.Add($"INVOKE_ID|{b.EntityId}|CloseDoor");
                 }
-                // Paso +5.0s: Presurizar ventiladores y volver luces a blanco
                 foreach (var b in blocks)
                 {
                     if (b is IMyAirVent)
@@ -923,7 +923,6 @@ namespace ClientPlugin
                     }
                 }
 
-                // Ordenar contenedores por cercanía al jugador para maximizar la probabilidad de estar en rango de puerto
                 var playerPos = character.WorldMatrix.Translation;
                 var nearbyCargos = GetConstructBlocks(grid)
                     .Where(b => b is IMyCargoContainer && b.HasInventory)
@@ -950,7 +949,6 @@ namespace ClientPlugin
                     string typeId = item.Value.Type.TypeId.ToString();
                     string sub = item.Value.Type.SubtypeId.ToString();
 
-                    // Conservar herramientas equipables, armas personales, bombonas y datapads
                     if (typeId.Contains("PhysicalGunObject") || sub.Contains("Bottle") || sub.Contains("Datapad"))
                         continue;
 
@@ -1209,6 +1207,13 @@ namespace ClientPlugin
                 _lastPb.CustomData = "";
                 Dbg($"RES recibido: {pbData}");
 
+                if (pbData.Contains("detenida") || pbData.Contains("completado") ||
+                    pbData.Contains("alcanzado") || pbData.Contains("anclados") ||
+                    pbData.Contains("nivelada") || pbData.Contains("abortado"))
+                {
+                    _currentAutoMode = "NONE";
+                }
+
                 var entries = pbData.Substring(4).Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries);
                 var combined = new List<string>(_pendingLocalNotes);
                 _pendingLocalNotes.Clear();
@@ -1407,11 +1412,9 @@ namespace ClientPlugin
             var emptySuggestions = new List<(string, string, long)>();
             if (string.IsNullOrWhiteSpace(rawQuery)) return (null, null, emptySuggestions);
 
-            // 1. Coincidencia directa por código (P1, U2) o nombre exacto/parcial
             var direct = FindBlockByCodeOrName(grid, rawQuery);
             if (direct != null) return (direct, null, emptySuggestions);
 
-            // 2. Revisar alias aprendidos previamente
             string cleanQuery = NormalizeForMatch(rawQuery);
             if (GetLearnedTargets().TryGetValue(cleanQuery, out var learnedName))
             {
@@ -1423,7 +1426,6 @@ namespace ClientPlugin
                 if (learnedBlk != null) return (learnedBlk, null, emptySuggestions);
             }
 
-            // 3. Búsqueda difusa entre grupos y bloques compatibles con la acción
             string reqIface = null;
             if (!string.IsNullOrEmpty(requiredMethod))
                 MethodCatalog.TryGetValue(requiredMethod, out reqIface);
@@ -1434,7 +1436,6 @@ namespace ClientPlugin
 
             var scored = new List<(int score, string name, string code, long id, MyCubeBlock block, bool isGroup)>();
 
-            // Evaluar grupos
             foreach (var grp in GetGridGroups(grid))
             {
                 if (grp == null || string.IsNullOrEmpty(grp.Name)) continue;
@@ -1448,7 +1449,6 @@ namespace ClientPlugin
                     scored.Add((score, grp.Name, "Grupo", 0, null, true));
             }
 
-            // Evaluar bloques terminales de la nave
             foreach (var b in GetConstructBlocks(grid))
             {
                 var tb = b as IMyTerminalBlock;
@@ -1468,7 +1468,6 @@ namespace ClientPlugin
                     else if (Levenshtein(tok, NormalizeForMatch(name)) <= 2) score += 25;
                 }
 
-                // Si el usuario pidió algo genérico compatible (ej. "lanzamisiles" -> RocketLauncher)
                 if (score == 0 && reqIface != null && tokens.Any(t =>
                     (t.Contains("misil") || t.Contains("cohete") || t.Contains("rocket")) && sub.IndexOf("Missile", StringComparison.OrdinalIgnoreCase) >= 0 ||
                     (t.Contains("piston") && b is IMyPistonBase) ||
@@ -1486,7 +1485,6 @@ namespace ClientPlugin
 
             scored.Sort((a, b) => b.score.CompareTo(a.score));
 
-            // Si hay un ganador único con ventaja clara, devolverlo y aprenderlo
             if (scored.Count == 1 && scored[0].score >= 60)
             {
                 LearnTargetMapping(rawQuery, scored[0].name);
@@ -1597,20 +1595,39 @@ namespace ClientPlugin
             return false;
         }
 
-        private static (string name, VRageMath.Vector3D pos, VRageMath.Vector3D fwd, VRageMath.Vector3D up)?
+        private static (string name, long targetGridId, VRageMath.Vector3D pos, VRageMath.Vector3D fwd, VRageMath.Vector3D up)?
             FindNearestDockableConnector(MyCubeGrid myGrid, string query, double maxRange = 2500.0)
         {
             var myPos = myGrid.WorldMatrix.Translation;
             string q = NormalizeForMatch(query ?? "");
             if (q == "0" || q == "auto") q = "";
 
-            var candidates = new List<(double dist, string name, VRageMath.Vector3D pos, VRageMath.Vector3D fwd, VRageMath.Vector3D up)>();
+            var myBlocks = GetConstructBlocks(myGrid).ToList();
+            var myConn = myBlocks.OfType<IMyShipConnector>().FirstOrDefault(c => c.IsFunctional);
+            var myCockpit = myBlocks.OfType<IMyShipController>().FirstOrDefault(c => c.CanControlShip);
+
+            var gravVec = Sandbox.Game.GameSystems.MyGravityProviderSystem.CalculateNaturalGravityInPoint(myPos);
+            bool inGravity = gravVec.LengthSquared() > 0.01;
+            var planetUp = inGravity ? -VRageMath.Vector3D.Normalize(gravVec) : VRageMath.Vector3D.Up;
+
+            double myConnVerticalComp = 0.0;
+            if (myConn != null && myCockpit != null)
+            {
+                var localFwd = VRageMath.Vector3D.TransformNormal(
+                    myConn.WorldMatrix.Forward, VRageMath.MatrixD.Transpose(myCockpit.WorldMatrix));
+                myConnVerticalComp = localFwd.Y;
+            }
+            else if (myConn != null && inGravity)
+            {
+                myConnVerticalComp = VRageMath.Vector3D.Dot(myConn.WorldMatrix.Forward, planetUp);
+            }
+
+            var candidates = new List<(double dist, string name, long gridId, VRageMath.Vector3D pos, VRageMath.Vector3D fwd, VRageMath.Vector3D up)>();
             long playerId = Sandbox.Game.World.MySession.Static?.LocalPlayerId ?? 0;
 
             foreach (var ent in Sandbox.Game.Entities.MyEntities.GetEntities())
             {
                 if (!(ent is MyCubeGrid otherGrid) || otherGrid == myGrid) continue;
-                // Evitar subgrillas mecánicas de nuestra propia nave
                 if (MyCubeGridGroups.Static?.Mechanical?.GetGroup(myGrid)?.Nodes.Any(n => n.NodeData == otherGrid) == true)
                     continue;
 
@@ -1618,10 +1635,17 @@ namespace ClientPlugin
                 foreach (var b in otherGrid.GetFatBlocks<MyCubeBlock>())
                 {
                     if (!(b is IMyShipConnector conn) || !conn.IsWorking) continue;
-                    if (conn.Status == MyShipConnectorStatus.Connected) continue; // Ya ocupado
+                    if (conn.Status == MyShipConnectorStatus.Connected) continue;
 
                     var rel = b.GetUserRelationToOwner(playerId);
                     if (rel == VRage.Game.MyRelationsBetweenPlayerAndBlock.Enemies) continue;
+
+                    if (inGravity && myConn != null)
+                    {
+                        double targetUpDot = VRageMath.Vector3D.Dot(conn.WorldMatrix.Forward, planetUp);
+                        if (Math.Abs(myConnVerticalComp + targetUpDot) > 0.38)
+                            continue;
+                    }
 
                     string cName = string.IsNullOrEmpty(conn.CustomName) ? otherGrid.DisplayName : $"{otherGrid.DisplayName} - {conn.CustomName}";
                     string cNorm = NormalizeForMatch(cName);
@@ -1630,13 +1654,13 @@ namespace ClientPlugin
 
                     double dist = VRageMath.Vector3D.Distance(myPos, conn.WorldMatrix.Translation);
                     if (dist <= maxRange)
-                        candidates.Add((dist, cName, conn.WorldMatrix.Translation, conn.WorldMatrix.Forward, conn.WorldMatrix.Up));
+                        candidates.Add((dist, cName, otherGrid.EntityId, conn.WorldMatrix.Translation, conn.WorldMatrix.Forward, conn.WorldMatrix.Up));
                 }
             }
 
             if (candidates.Count == 0) return null;
             var best = candidates.OrderBy(c => c.dist).First();
-            return (best.name, best.pos, best.fwd, best.up);
+            return (best.name, best.gridId, best.pos, best.fwd, best.up);
         }
     }
 }

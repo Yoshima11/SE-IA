@@ -19,6 +19,7 @@ namespace ClientPlugin
         private readonly Dictionary<string, string> _blockCodeMap = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, long> _blockCodeToId = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, long> _blockNameToId = new(StringComparer.OrdinalIgnoreCase);
+        private string _currentAutoMode = "NONE";
 
         private static readonly string[] KnownTerminalProperties =
         {
@@ -31,9 +32,9 @@ namespace ClientPlugin
             "EnableIdleMovement", "ThrowOut", "CollectAll",
             "FontSize", "FontColor", "Font", "TextPaddingSlider", "BackgroundColor", "Content"
         };
+
         private static readonly Dictionary<string, string[]> KeywordSynonyms = new()
         {
-
             ["cola"] = new[] { "assembler", "refinery" },
             ["encola"] = new[] { "assembler" },
             ["encolar"] = new[] { "assembler" },
@@ -116,7 +117,6 @@ namespace ClientPlugin
             ["desensamblar"] = new[] { "assembler" },
             ["recicla"] = new[] { "assembler" },
             ["reciclar"] = new[] { "assembler" },
-            ["cola"] = new[] { "assembler", "refinery" },
             ["lingotes"] = new[] { "refinery" },
             ["componentes"] = new[] { "assembler" },
             ["contenedor"] = new[] { "cargo", "container" },
@@ -167,8 +167,6 @@ namespace ClientPlugin
             ["ancla"] = new[] { "landing", "gear", "magplate" },
             ["hidrogeno"] = new[] { "hydrogen", "tank" },
             ["oxigeno"] = new[] { "oxygen", "tank", "vent" },
-            ["refineria"] = new[] { "refinery" },
-            ["ensamblador"] = new[] { "assembler" },
             ["antena"] = new[] { "antenna", "beacon" },
             ["baliza"] = new[] { "beacon" },
             ["temporizador"] = new[] { "timer" },
@@ -202,13 +200,11 @@ namespace ClientPlugin
                 Dbg($"[context] PB-visible filter: {before} -> {allBlocks.Count} blocks");
             }
 
-            // 1. GridSummary compacto
+            // 1. GridSummary compacto (incluye Alt y AutoMode para que el LLM razone sobre vuelo/navegación)
             var sb = new StringBuilder();
             sb.AppendLine(BuildGridSummary(allBlocks));
 
-
-            // 2. Grupos: si el usuario menciona "grupo"/"grupos", mostrar todos los grupos de la grilla;
-            // si no, filtrar los que coincidan con algún término de búsqueda
+            // 2. Grupos
             var groups = GetGridGroups(grid);
             if (groups.Count > 0)
             {
@@ -232,7 +228,7 @@ namespace ClientPlugin
                 }
             }
 
-            // 3. Bloques: si hay filtro de tipo, filtrar y ordenar por relevancia (coincidencia de nombre primero)
+            // 3. Bloques
             var selected = new List<MyCubeBlock>();
             if (hasTypeFilter)
             {
@@ -251,7 +247,6 @@ namespace ClientPlugin
             }
             else
             {
-                // Sin filtro: priorizar bloques "interesantes" (no genéricos) y limitar
                 var scored = new List<(int score, MyCubeBlock block)>();
                 foreach (var b in allBlocks)
                 {
@@ -318,7 +313,6 @@ namespace ClientPlugin
                 {
                     var subGrid = node?.NodeData;
                     if (subGrid == null) continue;
-                    // Evita grids conectadas por conectores si el grupo mecánico las expone
                     if (IsDockedViaConnector(pbGrid, subGrid)) continue;
                     EnqueueGrid(subGrid);
                 }
@@ -474,6 +468,7 @@ namespace ClientPlugin
             }
             return string.IsNullOrEmpty(subtype) ? "Terminal" : subtype;
         }
+
         private static bool IsDockedViaConnector(MyCubeGrid rootGrid, MyCubeGrid candidateGrid)
         {
             if (candidateGrid == rootGrid) return false;
@@ -490,7 +485,7 @@ namespace ClientPlugin
             return false;
         }
 
-        private static string BuildGridSummary(List<MyCubeBlock> allBlocks)
+        private string BuildGridSummary(List<MyCubeBlock> allBlocks)
         {
             float batCur = 0f, batMax = 0f, powOut = 0f, powMax = 0f, powIn = 0f;
             double h2Cur = 0, h2Cap = 0, o2Cur = 0, o2Cap = 0;
@@ -526,14 +521,26 @@ namespace ClientPlugin
             if (h2Cap > 0) tok.Add($"H2:{(h2Cur / h2Cap * 100.0):0}%");
             if (o2Cap > 0) tok.Add($"O2:{(o2Cur / o2Cap * 100.0):0}%");
             tok.Add($"Dmg:{damaged}");
+
             if (mainGrid != null && !mainGrid.IsStatic && mainGrid.Physics != null)
             {
                 float massTons = mainGrid.Physics.Mass / 1000f;
                 float speed = mainGrid.Physics.LinearVelocity.Length();
-                float gravG = mainGrid.Physics.Gravity.Length() / 9.81f;
+                var gravVec = Sandbox.Game.GameSystems.MyGravityProviderSystem.CalculateNaturalGravityInPoint(mainGrid.WorldMatrix.Translation);
+                float gravG = gravVec.Length() / 9.81f;
                 tok.Add($"Mass:{massTons:0}t");
                 tok.Add($"Spd:{speed:0.#}m/s");
-                if (gravG > 0.02f) tok.Add($"Grav:{gravG:0.##}G");
+                if (gravG > 0.02f)
+                {
+                    tok.Add($"Grav:{gravG:0.##}G");
+                    var planet = Sandbox.Game.Entities.MyGamePruningStructure.GetClosestPlanet(mainGrid.WorldMatrix.Translation);
+                    if (planet != null)
+                    {
+                        double surfDist = (planet.GetClosestSurfacePointGlobal(mainGrid.WorldMatrix.Translation) - mainGrid.WorldMatrix.Translation).Length();
+                        tok.Add($"Alt:{surfDist:0}m");
+                    }
+                }
+                tok.Add($"AutoMode:{_currentAutoMode}");
             }
             return $"- GridSummary [{string.Join("|", tok)}]";
         }
@@ -985,6 +992,45 @@ namespace ClientPlugin
                 sb.AppendLine($"Energía: Baterías {(batMax > 0 ? (batCur / batMax * 100f) : 0):0}% ({batCur:0.0}/{batMax:0.0} MWh) | Generación {genOut:0.0}/{genMax:0.0} MW | Balance neto baterías {netMw:+0.00;-0.00;0.00} MW{autonomy}");
             }
 
+            // 1b. Masa, empuje vertical y margen de carga útil en gravedad
+            if (!grid.IsStatic && grid.Physics != null)
+            {
+                double massKg = grid.Physics.Mass;
+                var gravVec = Sandbox.Game.GameSystems.MyGravityProviderSystem.CalculateNaturalGravityInPoint(grid.WorldMatrix.Translation);
+                double gravMag = gravVec.Length();
+
+                if (gravMag > 0.1)
+                {
+                    var upDir = -VRageMath.Vector3D.Normalize(gravVec);
+                    double maxUpThrustN = 0.0;
+                    foreach (var b in GetConstructBlocks(grid))
+                    {
+                        if (b is IMyThrust t && t.Enabled && t.IsFunctional)
+                        {
+                            double align = VRageMath.Vector3D.Dot(t.WorldMatrix.Backward, upDir);
+                            if (align > 0.2)
+                                maxUpThrustN += t.MaxEffectiveThrust * align;
+                        }
+                    }
+
+                    if (maxUpThrustN > 1.0)
+                    {
+                        double maxLiftMassKg = maxUpThrustN / gravMag;
+                        double remainingPayloadTons = (maxLiftMassKg - massKg) / 1000.0;
+                        double thrustLoadPct = (massKg / maxLiftMassKg) * 100.0;
+
+                        if (remainingPayloadTons >= 0)
+                            sb.AppendLine($"Sustentación: Masa actual {(massKg / 1000.0):0.1} t | Carga útil restante: +{remainingPayloadTons:0.1} t (uso empuje vertical {thrustLoadPct:0}%)");
+                        else
+                            sb.AppendLine($"Sustentación: Masa actual {(massKg / 1000.0):0.1} t | SOBRECARGA: +{Math.Abs(remainingPayloadTons):0.1} t sobre el límite de despegue ({thrustLoadPct:0}%)");
+                    }
+                }
+                else
+                {
+                    sb.AppendLine($"Masa actual en espacio: {(massKg / 1000.0):0.1} t");
+                }
+            }
+
             if (h2Cap > 0 || o2Cap > 0)
             {
                 var gasParts = new List<string>();
@@ -1064,7 +1110,7 @@ namespace ClientPlugin
             }
             catch { }
 
-            // 2. Balizas y Antenas activas en el mundo (incluye señales de facciones/encuentros hasta 50 km)
+            // 2. Balizas y Antenas activas en el mundo
             try
             {
                 long localPlayerId = Sandbox.Game.World.MySession.Static?.LocalPlayerId ?? 0;

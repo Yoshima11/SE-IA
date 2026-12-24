@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using LLama;
@@ -191,7 +192,7 @@ namespace ClientPlugin
             {
                 Thread.CurrentThread.Priority = ThreadPriority.BelowNormal;
                 var executor = new StatelessExecutor(_llamaModel, _modelParams);
-                string promptToRun = $"<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n";
+                string promptToRun = $"<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{user}\n/no_think<|im_end|>\n<|im_start|>assistant\n";
 
                 var inferenceParams = new InferenceParams
                 {
@@ -211,10 +212,7 @@ namespace ClientPlugin
                     await Task.Delay(5);
                 }
 
-                return sb.ToString()
-                    .Replace("<|im_end|>", "")
-                    .Replace("<|endoftext|>", "")
-                    .Trim();
+                return StripThinkBlocks(sb.ToString());
             }
             catch (Exception ex)
             {
@@ -241,7 +239,7 @@ namespace ClientPlugin
             {
                 Thread.CurrentThread.Priority = ThreadPriority.BelowNormal;
                 var executor = new StatelessExecutor(_llamaModel, _modelParams);
-                string promptToRun = $"<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n";
+                string promptToRun = $"<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{user}\n/no_think<|im_end|>\n<|im_start|>assistant\n";
 
                 RecordInferenceStart(promptToRun);
 
@@ -263,13 +261,15 @@ namespace ClientPlugin
                 {
                     sb.Append(piece);
                     tokenCount++;
-                    if (IsJsonComplete(sb.ToString())) break;
+                    string currentClean = StripThinkBlocks(sb.ToString());
+                    if (IsJsonComplete(currentClean)) break;
                     await Task.Delay(5);
                 }
 
                 sw.Stop();
-                RecordInferenceEnd(sb.ToString(), tokenCount, sw.ElapsedMilliseconds);
-                return sb.ToString().Replace("<|im_end|>", "").Replace("<|endoftext|>", "").Trim();
+                string finalOutput = StripThinkBlocks(sb.ToString());
+                RecordInferenceEnd(finalOutput, tokenCount, sw.ElapsedMilliseconds);
+                return finalOutput;
             }
             catch (Exception ex)
             {
@@ -296,6 +296,17 @@ namespace ClientPlugin
                 else if (c == ']') bracket--;
             }
             return seenOpen && brace == 0 && bracket == 0;
+        }
+
+        private static string StripThinkBlocks(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            string cleaned = Regex.Replace(
+                text, @"<think>[\s\S]*?</think>", "", RegexOptions.IgnoreCase);
+            int openIdx = cleaned.IndexOf("<think>", StringComparison.OrdinalIgnoreCase);
+            if (openIdx >= 0)
+                cleaned = cleaned.Substring(0, openIdx);
+            return cleaned.Replace("<|im_end|>", "").Replace("<|endoftext|>", "").Trim();
         }
 
         private void DisposeInference()
