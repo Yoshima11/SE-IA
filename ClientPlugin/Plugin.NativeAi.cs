@@ -570,7 +570,7 @@ namespace ClientPlugin
             double mass = Math.Max(500.0, grid.Physics?.Mass ?? 1000.0);
 
             // Margen dinámico continuo según velocidad:
-            // - A <= 2 m/s (acople, soldadura, aterrizaje): +0.6 m fuera del casco (o -0.2 m en inserción final de conector)
+            // - A <= 2 m/s (acople, soldadura, aterrizaje): +0.6 m fuera del casco (o -0.25 m en inserción final)
             // - A 50+ m/s (crucero/persecución): hasta +18 m fuera del casco
             double speedFactor = MathHelper.Clamp((refSpeed - 1.5) / 45.0, 0.0, 1.0);
             double dynamicHullBuffer = isFinalDockInsert
@@ -586,7 +586,7 @@ namespace ClientPlugin
             Vector3D safeVel = desiredVel;
             var cameras = blocks.OfType<Sandbox.ModAPI.IMyCameraBlock>().Where(c => c.IsWorking).ToList();
 
-            // === 1. PROTECCIÓN VERTICAL PLANETARIA (alcance infinito, margen proporcional a velocidad) ===
+            // === 1. PROTECCIÓN VERTICAL PLANETARIA Y SUBTERRÁNEA (TÚNELES / CUEVAS) ===
             if (hasGrav && !isFinalDockInsert)
             {
                 double rawVertBrake = GetDirectionalBrakeAccel(blocks, mass, grav, -planetUp);
@@ -603,42 +603,61 @@ namespace ClientPlugin
                 var planet = MyGamePruningStructure.GetClosestPlanet(shipCenter);
                 if (planet != null && !isLanding)
                 {
-                    Vector3D horizVel = safeVel - Vector3D.Dot(safeVel, planetUp) * planetUp;
-                    Vector3D[] groundProbes = horizVel.LengthSquared() > 4.0
-                        ? new[]
-                        {
-                            shipCenter,
-                            shipCenter + Vector3D.Normalize(horizVel) * 35.0,
-                            shipCenter + Vector3D.Normalize(horizVel) * 80.0
-                        }
-                        : new[] { shipCenter };
+                    var pCopy = shipCenter;
+                    var outerSurfPt = planet.GetClosestSurfacePointGlobal(ref pCopy);
+                    bool isUnderground = Vector3D.Dot(shipCenter - outerSurfPt, planetUp) < -2.0;
 
                     double minGroundAlt = double.MaxValue;
-                    foreach (var pt in groundProbes)
+                    if (isUnderground)
                     {
-                        var pCopy = pt;
-                        var surfPt = planet.GetClosestSurfacePointGlobal(ref pCopy);
-                        double alt = Vector3D.Distance(pt, surfPt);
-                        if (alt < minGroundAlt) minGroundAlt = alt;
+                        // Dentro de un túnel o búnker excavado: medir distancia al suelo real con LiDAR/Raycast
+                        Vector3D floorHit = CastLidarRay(grid, cameras, shipCenter, -planetUp, 150.0, out _);
+                        if (floorHit != Vector3D.Zero)
+                            minGroundAlt = Vector3D.Distance(shipCenter, floorHit);
+                    }
+                    else
+                    {
+                        Vector3D horizVel = safeVel - Vector3D.Dot(safeVel, planetUp) * planetUp;
+                        Vector3D[] groundProbes = horizVel.LengthSquared() > 4.0
+                            ? new[]
+                            {
+                                shipCenter,
+                                shipCenter + Vector3D.Normalize(horizVel) * 35.0,
+                                shipCenter + Vector3D.Normalize(horizVel) * 80.0
+                            }
+                            : new[] { shipCenter };
+
+                        foreach (var pt in groundProbes)
+                        {
+                            var ptCopy = pt;
+                            var surfPt = planet.GetClosestSurfacePointGlobal(ref ptCopy);
+                            double alt = Vector3D.Distance(pt, surfPt);
+                            if (alt < minGroundAlt) minGroundAlt = alt;
+                        }
                     }
 
-                    // El colchón respecto al suelo también se reduce suavemente al bajar la velocidad
-                    double groundFloorMargin = shipHalfExtent + (0.6 + speedFactor * 13.5);
-                    double freeVertDist = Math.Max(0.0, minGroundAlt - groundFloorMargin);
-                    double maxAllowedDown = Math.Sqrt(2.0 * safeVertBrake * freeVertDist);
+                    double groundFloorMargin = (mode == "DOCK_SERVO")
+                        ? (shipHalfExtent * 0.6)
+                        : (shipHalfExtent + (0.6 + speedFactor * 13.5));
 
-                    double currentDownSpeed = Math.Max(desiredDownSpeed, -Vector3D.Dot(curVel, planetUp));
-                    if (desiredDownSpeed > maxAllowedDown || currentDownSpeed > maxAllowedDown)
+                    if (minGroundAlt < double.MaxValue)
                     {
-                        double curDown = -Vector3D.Dot(safeVel, planetUp);
-                        if (curDown > maxAllowedDown)
-                            safeVel += planetUp * (curDown - maxAllowedDown);
-                    }
+                        double freeVertDist = Math.Max(0.0, minGroundAlt - groundFloorMargin);
+                        double maxAllowedDown = Math.Sqrt(2.0 * safeVertBrake * freeVertDist);
 
-                    if (minGroundAlt < groundFloorMargin)
-                    {
-                        double pushUp = MathHelper.Clamp((groundFloorMargin - minGroundAlt) * 3.0, 1.0, 25.0);
-                        safeVel += planetUp * pushUp;
+                        double currentDownSpeed = Math.Max(desiredDownSpeed, -Vector3D.Dot(curVel, planetUp));
+                        if (desiredDownSpeed > maxAllowedDown || currentDownSpeed > maxAllowedDown)
+                        {
+                            double curDown = -Vector3D.Dot(safeVel, planetUp);
+                            if (curDown > maxAllowedDown)
+                                safeVel += planetUp * (curDown - maxAllowedDown);
+                        }
+
+                        if (minGroundAlt < groundFloorMargin)
+                        {
+                            double pushUp = MathHelper.Clamp((groundFloorMargin - minGroundAlt) * 3.0, 1.0, 25.0);
+                            safeVel += planetUp * pushUp;
+                        }
                     }
                 }
             }
@@ -698,7 +717,7 @@ namespace ClientPlugin
                 if (mode == "DOCK_SERVO" && flightState != null && hitId == flightState.TargetGridId)
                 {
                     if (isFinalDockInsert) return;
-                    if (Vector3D.Distance(hitPt, flightState.FinalTargetPos) < 3.5) return;
+                    if (Vector3D.Distance(hitPt, flightState.FinalTargetPos) < shipHalfExtent + 5.0) return;
                 }
 
                 double dist = Vector3D.Distance(shipCenter, hitPt);
@@ -794,6 +813,7 @@ namespace ClientPlugin
                     }
                 }
             }
+
             return safeVel;
         }
 
