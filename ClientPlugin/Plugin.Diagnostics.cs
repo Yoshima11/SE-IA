@@ -17,7 +17,6 @@ namespace ClientPlugin
         private int _ordersWithNoAction;
         private int _ordersWithUnknownAction;
         private int _ordersWithHallucinatedCode;
-        private int _ordersWithExecutionError;
 
         private static readonly string DiagnosticsLog =
             Path.Combine(PluginDir, "seai_diagnostics.log");
@@ -50,7 +49,7 @@ namespace ClientPlugin
             Diag($"Gen: {_lastGenTokens}tok | {_lastInferenceMs}ms");
             Diag($"Plan: {_lastPlanJson}");
             Diag($"Result: {_lastExecutionResult}");
-            Diag($"Stats: orders={_ordersProcessed} validJson={_ordersWithValidJson} noAction={_ordersWithNoAction} unknownAction={_ordersWithUnknownAction} hallucinated={_ordersWithHallucinatedCode} execErr={_ordersWithExecutionError}");
+            Diag($"Stats: orders={_ordersProcessed} validJson={_ordersWithValidJson} noAction={_ordersWithNoAction} unknownAction={_ordersWithUnknownAction} hallucinated={_ordersWithHallucinatedCode}");
         }
 
         private void DetectHallucination(string planJson)

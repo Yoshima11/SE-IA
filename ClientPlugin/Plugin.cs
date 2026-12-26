@@ -38,15 +38,6 @@ namespace ClientPlugin
         private readonly ConcurrentQueue<(string text, string targetGrid)> _outputQueue = new();
         private readonly ConcurrentQueue<(string planJson, string orderText, string targetGrid, int step, string observations)> _planQueue = new();
 
-        private sealed class ScheduledAction
-        {
-            public DateTime ExecuteAtUtc;
-            public string ActionJson;
-            public string TargetGrid;
-            public string Description;
-        }
-        private readonly List<ScheduledAction> _scheduledActions = new();
-
         private bool _inferenceBusy;
         private bool _chatSubscribed;
         private bool _dumped;
@@ -108,6 +99,13 @@ namespace ClientPlugin
             Dbg($"Orden: \"{order}\" @{(targetGrid ?? "(auto)")}");
         }
 
+        private static bool IsEmergencyStopCommand(string text)
+        {
+            string clean = RemoveAccents((text ?? "").Trim().ToLowerInvariant());
+            return clean == "alto" || clean == "detente" || clean == "para" ||
+                   clean == "parar" || clean == "stop" || clean == "frena";
+        }
+
         public void Update()
         {
             if (!_ready) return;
@@ -121,34 +119,45 @@ namespace ClientPlugin
             try
             {
                 PollStateFromLastPb();
+                ProcessNativeAiFlightMonitor();
                 ProcessActiveSequences();
-                ProcessScheduledActions();
+                ProcessActiveMission();
                 CheckGridAlerts();
 
-                if (_inputQueue.TryDequeue(out var ord) && !_inferenceBusy)
+                // Prioridad máxima: parada de emergencia inmediata incluso si la IA está pensando
+                if (_inputQueue.TryPeek(out var peekOrd) && IsEmergencyStopCommand(peekOrd.Text))
+                {
+                    _inputQueue.TryDequeue(out var stopOrd);
+                    var (_, stopGrid) = FindTarget(stopOrd.TargetGrid);
+                    AbortMission("SeAI: Parada de emergencia ejecutada. Sistemas estabilizados.");
+                    if (stopGrid != null)
+                        SendBatchToPb(new List<string> { "STOP" }, stopGrid.DisplayName);
+                    return;
+                }
+
+                if (!_inferenceBusy && _inputQueue.TryDequeue(out var ord))
                 {
                     var text = ord.Text;
                     var targetGrid = ord.TargetGrid;
+                    var (_, grid) = FindTarget(targetGrid);
+                    string gridName = grid?.DisplayName;
+                    long gridId = grid?.EntityId ?? 0;
 
-                    string lowerTrim = text.Trim().ToLowerInvariant();
+                    string lowerTrim = RemoveAccents(text.Trim().ToLowerInvariant());
                     if (lowerTrim == "nueva charla" || lowerTrim == "olvida todo" || lowerTrim == "limpiar memoria" || lowerTrim == "reset")
                     {
                         ClearChatHistory("comando manual");
-                        _activeSequences.Clear();
-                        _scheduledActions.Clear();
-                        ShowChat("Memoria de conversación y secuencias reiniciadas.");
+                        AbortMission("Memoria de conversación y tareas activas reiniciadas.");
                         return;
                     }
                     if (lowerTrim == "cancela secuencia" || lowerTrim == "cancelar secuencia" || lowerTrim == "detener secuencia" || lowerTrim == "abortar")
                     {
-                        int cancelled = _activeSequences.Count;
-                        _activeSequences.Clear();
-                        ShowChat(cancelled > 0 ? $"Secuencias canceladas ({cancelled})." : "No había secuencias activas.");
+                        int cancelled = _activeSequences.Count + (_mission != null ? 1 : 0);
+                        AbortMission(cancelled > 0 ? $"Tareas y secuencias canceladas ({cancelled})." : "No había tareas activas.");
+                        if (grid != null)
+                            SendBatchToPb(new List<string> { "STOP" }, grid.DisplayName);
                         return;
                     }
-                    var (pb, grid) = FindTarget(targetGrid);
-                    string gridName = grid?.DisplayName;
-                    long gridId = grid?.EntityId ?? 0;
 
                     _lastOrderText = text;
                     _lastShipSummary = grid != null ? BuildFullShipReport(grid) : "";
@@ -176,24 +185,14 @@ namespace ClientPlugin
 
                     if (!answeredLocally)
                     {
-                        _inferenceBusy = true;
-                        string blocksList = grid != null ? BuildBlocksList(grid, text) : "";
-
-
-                        Task.Run(() =>
+                        if (grid == null)
                         {
-                            try
-                            {
-                                string planJson = PlanActions(text, blocksList, gridId);
-                                _lastPlanJson = planJson;
-                                _ordersWithValidJson++;
-                                DetectHallucination(planJson);
-                                Dbg($"[planner] {planJson}");
-                                _planQueue.Enqueue((planJson, text, gridName, 1, ""));
-                            }
-                            catch (Exception ex) { Dbg("ERROR task: " + ex); }
-                            finally { _inferenceBusy = false; }
-                        });
+                            ShowChat("No encontré ninguna grilla activa en rango, capitán.");
+                        }
+                        else
+                        {
+                            StartMission(text, grid);
+                        }
                     }
                 }
 
@@ -202,7 +201,7 @@ namespace ClientPlugin
                     var (_, grid) = FindTarget(plan.targetGrid);
                     if (grid == null)
                     {
-                        ShowChat("No encontré ninguna grilla activa en rango, capitán.");
+                        AbortMission("No encontré ninguna grilla activa en rango, capitán.");
                         continue;
                     }
 
@@ -217,7 +216,7 @@ namespace ClientPlugin
                         Dbg($"[react] Paso {plan.step} -> Observación: {string.Join(" | ", newObs)}");
 
                         _inferenceBusy = true;
-                        string blocksList = BuildBlocksList(grid, plan.orderText);
+                        string blocksList = BuildAgentEnvironmentContext(grid, plan.orderText);
                         long gridId = grid.EntityId;
                         int nextStep = plan.step + 1;
 
@@ -256,38 +255,6 @@ namespace ClientPlugin
                 }
             }
             catch (Exception ex) { Dbg("ERROR Update: " + ex.GetType().Name + ": " + ex.Message); }
-        }
-
-        private static string BuildChatMl(string system, string user) =>
-            $"<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n";
-
-        private void ProcessScheduledActions()
-        {
-            if (_scheduledActions.Count == 0) return;
-
-            var now = DateTime.UtcNow;
-            var due = new List<ScheduledAction>();
-            for (int i = _scheduledActions.Count - 1; i >= 0; i--)
-            {
-                if (_scheduledActions[i].ExecuteAtUtc <= now)
-                {
-                    due.Add(_scheduledActions[i]);
-                    _scheduledActions.RemoveAt(i);
-                }
-            }
-
-            // Ejecutar en orden cronológico original
-            due.Reverse();
-            foreach (var item in due)
-            {
-                var (_, grid) = FindTarget(item.TargetGrid, silent: true);
-                if (grid == null) continue;
-
-                Dbg($"[schedule] Ejecutando paso diferido: {item.ActionJson}");
-                var res = ExecutePlan(item.ActionJson, grid, out bool sentToPb);
-                if (!sentToPb && res.Count > 0)
-                    FormatAndShowResponse(res);
-            }
         }
 
         private List<string> TryExecuteInspectActions(string json, MyCubeGrid grid)

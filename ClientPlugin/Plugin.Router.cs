@@ -79,7 +79,8 @@ namespace ClientPlugin
 
             if (candidates.Count == 0) { if (!silent) Dbg("FindTarget: ningún PB con " + PbName); return (null, null); }
 
-            var controlled = MySession.Static?.LocalHumanPlayer?.Controller?.ControlledEntity?.Entity as MyCubeGrid;
+            var ctrlEnt = MySession.Static?.LocalHumanPlayer?.Controller?.ControlledEntity?.Entity;
+            var controlled = (ctrlEnt as MyCubeGrid) ?? (ctrlEnt as MyCubeBlock)?.CubeGrid;
 
             if (!string.IsNullOrEmpty(targetGrid))
             {
@@ -105,6 +106,7 @@ namespace ClientPlugin
                 return (null, null);
             }
 
+            // 1. Si el personaje está sentado en una cabina o asiento, usar esa malla
             if (controlled != null)
             {
                 var ctrlGroup = MyCubeGridGroups.Static?.Mechanical?.GetGroup(controlled);
@@ -112,25 +114,18 @@ namespace ClientPlugin
                 {
                     if (c.grid == controlled || (ctrlGroup != null && ctrlGroup.Nodes.Any(n => n.NodeData == c.grid)))
                     {
-                        if (!silent) Dbg($"FindTarget: auto -> pilotada '{c.grid.DisplayName}'");
+                        if (!silent) Dbg($"FindTarget: auto -> malla de cabina/asiento '{c.grid.DisplayName}'");
                         return c;
                     }
                 }
             }
-
-            var orderedByDist = candidates
+            // 2. Si está a pie y no especificó nombre, tomar la rejilla más cercana al personaje
+            var nearest = candidates
                 .Select(c => (c.pb, c.grid, dist: GetDistanceToPlayer(c.grid, c.pb)))
                 .OrderBy(x => x.dist)
-                .ToList();
+                .First();
 
-            var nearest = orderedByDist[0];
-            if (nearest.dist <= SuitAntennaRange)
-            {
-                if (!silent) Dbg($"FindTarget: auto -> PB más cercano '{nearest.grid.DisplayName}' ({nearest.dist:0} m)");
-                return (nearest.pb, nearest.grid);
-            }
-
-            if (!silent) Dbg($"FindTarget: PB más cercano '{nearest.grid.DisplayName}' está fuera de rango ({nearest.dist:0} m)");
+            if (!silent) Dbg($"FindTarget: auto -> rejilla más cercana '{nearest.grid.DisplayName}' ({nearest.dist:0} m)");
             return (nearest.pb, nearest.grid);
         }
 

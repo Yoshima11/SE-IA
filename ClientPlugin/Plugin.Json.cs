@@ -438,7 +438,126 @@ namespace ClientPlugin
                 }
                 case "LIST_PROPERTIES": return $"LIST_PROPS|{Extract(json, "block")}";
                 case "LIST_BLOCKS":     return "LIST_BLOCKS";
-                default:                return null;
+
+                // === Comandos de navegación / vuelo / soldadura / molienda ===
+                case "MOVE_REL":
+                    return $"MOVE_REL|{Extract(json, "axis")}|{Extract(json, "meters")}";
+
+                case "NAVIGATE":
+                {
+                    var name = Extract(json, "name");
+                    if (string.IsNullOrEmpty(name) || name == "0") name = "Destino";
+                    var speed = Extract(json, "speed");
+                    if (string.IsNullOrEmpty(speed) || speed == "0") speed = "100";
+                    var standoff = Extract(json, "standoff");
+                    if (string.IsNullOrEmpty(standoff) || standoff == "0") standoff = "0";
+                    var altitude = Extract(json, "altitude");
+                    if (string.IsNullOrEmpty(altitude) || altitude == "0") altitude = "500";
+                    return $"NAVIGATE|{name}|{Extract(json, "x")}|{Extract(json, "y")}|{Extract(json, "z")}|{speed}|{standoff}|{altitude}";
+                }
+
+                case "NAVIGATE_SIGNAL":
+                {
+                    var name = Extract(json, "name");
+                    if (string.IsNullOrEmpty(name) || name == "0") name = "Signal";
+                    var speed = Extract(json, "speed");
+                    if (string.IsNullOrEmpty(speed) || speed == "0") speed = "100";
+                    var altitude = Extract(json, "altitude");
+                    if (string.IsNullOrEmpty(altitude) || altitude == "0") altitude = "500";
+                    return $"NAVIGATE_SIGNAL|{name}|{speed}|{altitude}";
+                }
+
+                case "SET_NAV":
+                {
+                    var speed = Extract(json, "speed");
+                    if (string.IsNullOrEmpty(speed) || speed == "0") speed = "-1";
+                    var altitude = Extract(json, "altitude");
+                    if (string.IsNullOrEmpty(altitude) || altitude == "0") altitude = "-1";
+                    return $"SET_NAV|{speed}|{altitude}";
+                }
+
+                case "LEVEL":   return "LEVEL";
+                case "LAND":    return "LAND";
+
+                case "DOCK":
+                {
+                    var name = Extract(json, "name");
+                    if (string.IsNullOrEmpty(name) || name == "0") name = "Conector";
+                    var gridId = Extract(json, "gridId");
+                    if (string.IsNullOrEmpty(gridId)) gridId = "0";
+                    return $"DOCK|{name}|" +
+                           $"{Extract(json, "x")}|{Extract(json, "y")}|{Extract(json, "z")}|" +
+                           $"{Extract(json, "fx")}|{Extract(json, "fy")}|{Extract(json, "fz")}|" +
+                           $"{Extract(json, "ux")}|{Extract(json, "uy")}|{Extract(json, "uz")}|{gridId}";
+                }
+
+                case "WELD_POS":
+                    return $"WELD_POS|{Extract(json, "x")}|{Extract(json, "y")}|{Extract(json, "z")}|" +
+                           $"{Extract(json, "nx")}|{Extract(json, "ny")}|{Extract(json, "nz")}";
+
+                case "GRIND_POS":
+                    return $"GRIND_POS|{Extract(json, "x")}|{Extract(json, "y")}|{Extract(json, "z")}|" +
+                           $"{Extract(json, "nx")}|{Extract(json, "ny")}|{Extract(json, "nz")}";
+
+                // WELD_STEP / GRIND_STEP son comandos de MISIÓN (no se envían al PB directamente).
+                // El switch de ExecuteSinglePlanStep los intercepta antes de llegar a JsonToSimple.
+                // Aquí los dejamos pasar como null para que no se envíen por error al PB si el
+                // dispatcher los procesa desde otro lado.
+                case "WELD_STEP":
+                case "GRIND_STEP":
+                    return null;
+
+                // === Fábrica ===
+                case "PRODUCE":
+                {
+                    var block = Extract(json, "block");
+                    if (string.IsNullOrEmpty(block) || block == "0") block = "auto";
+                    var item = Extract(json, "item");
+                    if (string.IsNullOrEmpty(item) || item == "0") item = Extract(json, "blueprint");
+                    var count = Extract(json, "count");
+                    if (string.IsNullOrEmpty(count)) count = "1";
+                    return $"PRODUCE|{block}|{item}|{count}";
+                }
+
+                case "DISASSEMBLE":
+                {
+                    var block = Extract(json, "block");
+                    if (string.IsNullOrEmpty(block) || block == "0") block = "auto";
+                    var item = Extract(json, "item");
+                    if (string.IsNullOrEmpty(item) || item == "0") item = Extract(json, "blueprint");
+                    var count = Extract(json, "count");
+                    if (string.IsNullOrEmpty(count)) count = "1";
+                    return $"DISASSEMBLE|{block}|{item}|{count}";
+                }
+
+                case "CLEAR_QUEUE":
+                {
+                    var block = Extract(json, "block");
+                    if (string.IsNullOrEmpty(block) || block == "0") block = "auto";
+                    var item = Extract(json, "item");
+                    if (string.IsNullOrEmpty(item) || item == "0") item = "ALL";
+                    return $"CLEAR_QUEUE|{block}|{item}";
+                }
+
+                // === Inventario ===
+                case "MOVE":
+                case "MOVE_ITEMS":
+                {
+                    var src = Extract(json, "source");
+                    if (string.IsNullOrEmpty(src) || src == "0") src = Extract(json, "from");
+                    if (string.IsNullOrEmpty(src) || src == "0") src = "auto";
+                    var dst = Extract(json, "dest");
+                    if (string.IsNullOrEmpty(dst) || dst == "0") dst = Extract(json, "to");
+                    if (string.IsNullOrEmpty(dst) || dst == "0") dst = "NONE";
+                    var item = Extract(json, "item");
+                    if (string.IsNullOrEmpty(item) || item == "0") item = "ALL";
+                    var amount = Extract(json, "amount");
+                    if (string.IsNullOrEmpty(amount) || amount == "0") amount = Extract(json, "count");
+                    if (string.IsNullOrEmpty(amount) || amount == "0") amount = "0";
+                    return $"MOVE|{src}|{dst}|{item}|{amount}";
+                }
+
+                default: return null;
             }
         }
 

@@ -18,10 +18,12 @@ namespace ClientPlugin
     public partial class Plugin
     {
         private LLamaWeights _llamaModel;
+        private LLamaContext _llamaContext;
         private ModelParams _modelParams;
+
         private readonly object _inferenceLock = new object();
 
-        private const uint ContextSize = 8192;
+        private const uint ContextSize = 16000;
 
         [DllImport("libc", SetLastError = true)]
         private static extern int unsetenv(string name);
@@ -125,8 +127,8 @@ namespace ClientPlugin
                 GpuLayerCount = 99,
                 MainGpu = 0,
                 Threads = 2,
-                BatchSize = 64,
-                UBatchSize = 64,
+                BatchSize = 200,
+                UBatchSize = 200,
                 FlashAttention = true
             };
 
@@ -191,6 +193,8 @@ namespace ClientPlugin
             try
             {
                 Thread.CurrentThread.Priority = ThreadPriority.BelowNormal;
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
                 var executor = new StatelessExecutor(_llamaModel, _modelParams);
                 string promptToRun = $"<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{user}\n/no_think<|im_end|>\n<|im_start|>assistant\n";
 
@@ -238,6 +242,8 @@ namespace ClientPlugin
             try
             {
                 Thread.CurrentThread.Priority = ThreadPriority.BelowNormal;
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
                 var executor = new StatelessExecutor(_llamaModel, _modelParams);
                 string promptToRun = $"<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{user}\n/no_think<|im_end|>\n<|im_start|>assistant\n";
 
@@ -311,7 +317,9 @@ namespace ClientPlugin
 
         private void DisposeInference()
         {
+            try { _llamaContext?.Dispose(); } catch { }
             try { _llamaModel?.Dispose(); } catch { }
+            _llamaContext = null;
             _llamaModel = null;
             _modelParams = null;
         }

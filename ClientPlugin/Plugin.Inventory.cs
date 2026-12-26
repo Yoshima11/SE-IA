@@ -12,11 +12,9 @@ namespace ClientPlugin
 {
     public partial class Plugin
     {
-        private static readonly Dictionary<string, string[]> ItemSynonyms = new()
+        private static readonly Dictionary<string, string[]> ItemSynonyms = new(StringComparer.OrdinalIgnoreCase)
         {
-            // ============================================================
             // HERRAMIENTAS DE MANO (Niveles 1 a 4)
-            // ============================================================
             ["WelderItem"]  = new[] { "soldador", "soldadores", "welder" },
             ["Welder2Item"] = new[] { "soldador mejorado", "welder 2", "welder2" },
             ["Welder3Item"] = new[] { "soldador avanzado", "welder 3", "welder3" },
@@ -32,9 +30,7 @@ namespace ClientPlugin
             ["HandDrill3Item"] = new[] { "taladro avanzado", "drill 3", "drill3" },
             ["HandDrill4Item"] = new[] { "taladro elite", "taladro élite", "drill 4", "drill4" },
 
-            // ============================================================
-            // ARMAS PERSONALES (Pistolas, Rifles, Lanzacohetes)
-            // ============================================================
+            // ARMAS PERSONALES
             ["SemiAutoPistolItem"]  = new[] { "pistola", "pistolas", "pistola semiautomatica", "pistol" },
             ["FullAutoPistolItem"]  = new[] { "pistola automatica", "pistola automática", "subfusil", "fullautopistol" },
             ["ElitePistolItem"]     = new[] { "pistola elite", "pistola élite", "elitepistol" },
@@ -44,145 +40,74 @@ namespace ClientPlugin
             ["RapidFireAutomaticRifleItem"] = new[] { "rifle rapido", "rifle rápido", "fusil rapido", "rapidfire" },
             ["UltimateAutomaticRifleItem"]  = new[] { "rifle elite", "rifle élite", "francotirador", "sniper", "ultimaterifle" },
 
-            ["BasicHandHeldLauncherItem"]    = new[] { "lanzacohetes", "bazuca", "rocketlauncher", "handheldlauncher" },
+            ["BasicHandHeldLauncherItem"]    = new[] { "lanzacohetes", "bazuca", "rocketlauncher", "handheldlauncher", "lanzagranadas" },
             ["AdvancedHandHeldLauncherItem"] = new[] { "lanzacohetes avanzado", "lanzacohetes elite", "lanzacohetes élite" },
 
-            // ============================================================
             // CARGADORES DE ARMAS PERSONALES
-            // ============================================================
-            ["SemiAutoPistolMagazine"]        = new[] { "cargador pistola", "municion pistola", "balas pistola" },
-            ["FullAutoPistolMagazine"]        = new[] { "cargador pistola automatica", "municion pistola automatica" },
-            ["ElitePistolMagazine"]           = new[] { "cargador pistola elite", "municion pistola elite" },
-            ["AutomaticRifleGun_Mag_20rd"]    = new[] { "cargador rifle", "municion rifle", "balas rifle" },
-            ["PreciseAutomaticRifleGun_Mag_5rd"]   = new[] { "cargador rifle preciso", "municion rifle preciso" },
+            ["SemiAutoPistolMagazine"]              = new[] { "cargador pistola", "municion pistola", "balas pistola" },
+            ["FullAutoPistolMagazine"]              = new[] { "cargador pistola automatica", "municion pistola automatica" },
+            ["ElitePistolMagazine"]                 = new[] { "cargador pistola elite", "municion pistola elite" },
+            ["AutomaticRifleGun_Mag_20rd"]          = new[] { "cargador rifle", "municion rifle", "balas rifle" },
+            ["PreciseAutomaticRifleGun_Mag_5rd"]    = new[] { "cargador rifle preciso", "municion rifle preciso" },
             ["RapidFireAutomaticRifleGun_Mag_50rd"] = new[] { "cargador rifle rapido", "municion rifle rapido" },
             ["UltimateAutomaticRifleGun_Mag_30rd"]  = new[] { "cargador rifle elite", "municion rifle elite" },
 
-            // ============================================================
             // BOMBONAS Y CONSUMIBLES
-            // ============================================================
             ["OxygenBottle"]   = new[] { "bombona de oxigeno", "bombona de oxígeno", "botella de oxigeno", "botella de oxígeno", "oxygenbottle" },
             ["HydrogenBottle"] = new[] { "bombona de hidrogeno", "bombona de hidrógeno", "botella de hidrogeno", "botella de hidrógeno", "hydrogenbottle" },
             ["Datapad"]        = new[] { "datapad", "tableta", "libreta" },
-            // ============================================================
+            ["PackageItem"]    = new[] { "paquete", "paquetes", "package" },
+
             // COMPONENTES
-            // ============================================================
-            ["SteelPlate"] = new[] { "placa", "placas", "acero", "steelplate", "placa de acero" },
-            ["Construction"] = new[] { "componente", "componentes", "construccion", "construcción", "construction" },
-            ["InteriorPlate"] = new[] { "placa", "placas", "interior", "placa interior" },
-            ["MetalGrid"] = new[] { "rejilla", "rejillas", "metal", "grid", "rejilla metalica", "rejilla metálica" },
-            ["LargeTube"] = new[] { "tubo", "tubos", "grande", "tubo grande", "tubo de acero grande", "tubos de acero grandes", "largetube" },
-            ["SmallTube"] = new[] { "tubo", "tubos", "pequeño", "tubo pequeño", "tubo de acero", "tubo de acero pequeño", "smalltube" },
-            ["Motor"] = new[] { "motor", "motores" },
-            ["Display"] = new[] { "pantalla", "pantallas", "display", "monitor" },
-            ["Computer"] = new[] { "computadora", "computadoras", "ordenador", "computer" },
-            ["SolarCell"] = new[] { "celula", "célula", "celulas", "células", "solar", "panel solar" },
-            ["PowerCell"] = new[] { "celula", "célula", "celulas", "células", "energia", "energía", "powercell" },
-            ["RadioCommunicationComponent"] = new[] { "componente", "componentes", "radio", "comunicacion", "comunicación" },
-            ["DetectorComponent"] = new[] { "componente", "componentes", "detector" },
-            ["Explosives"] = new[] { "explosivo", "explosivos", "explosives" },
-            ["MedicalComponent"] = new[] { "medico", "médico", "medicos", "médicos", "medical" },
-            ["Reactor"] = new[] { "reactor", "reactores" },
-            ["Thrust"] = new[] { "propulsor", "propulsores", "thrust" },
-            ["GravityGeneratorComponent"] = new[] { "componente", "componentes", "gravedad", "gravity" },
-            ["PrototechComponent"] = new[] { "componente", "componentes", "prototech" },
-            ["Sabiroid"] = new[] { "sabiroid" },
+            ["SteelPlate"]                  = new[] { "placa", "placas", "acero", "steelplate", "placa de acero" },
+            ["Construction"]                = new[] { "componente", "componentes", "construccion", "construcción", "construction" },
+            ["InteriorPlate"]               = new[] { "placa interior", "interior", "interiorplate" },
+            ["MetalGrid"]                   = new[] { "rejilla", "rejillas", "grid", "rejilla metalica", "rejilla metálica" },
+            ["LargeTube"]                   = new[] { "tubo grande", "tubo de acero grande", "tubos de acero grandes", "largetube" },
+            ["SmallTube"]                   = new[] { "tubo", "tubos", "tubo pequeño", "tubo de acero", "tubo de acero pequeño", "smalltube" },
+            ["Motor"]                       = new[] { "motor", "motores" },
+            ["Display"]                     = new[] { "pantalla", "pantallas", "display", "monitor" },
+            ["Computer"]                    = new[] { "computadora", "computadoras", "ordenador", "computer" },
+            ["SolarCell"]                   = new[] { "celula solar", "célula solar", "celulas solares", "células solares", "solarcell" },
+            ["PowerCell"]                   = new[] { "celula de energia", "célula de energía", "celulas de energia", "powercell" },
+            ["RadioCommunicationComponent"] = new[] { "componente de radio", "radio", "comunicacion", "comunicación" },
+            ["DetectorComponent"]           = new[] { "componente detector", "detector" },
+            ["Explosives"]                  = new[] { "explosivo", "explosivos", "explosives" },
+            ["MedicalComponent"]            = new[] { "componente medico", "médico", "medicos", "médicos", "medical" },
+            ["Reactor"]                     = new[] { "componente reactor", "reactor" },
+            ["Thrust"]                      = new[] { "componente propulsor", "thrust" },
+            ["GravityGeneratorComponent"]   = new[] { "componente gravedad", "gravity" },
+            ["PrototechComponent"]          = new[] { "prototech" },
 
-            // ============================================================
-            // MUNICIÓN
-            // ============================================================
-            ["GatlingAmmo"] = new[] { "municion", "munición", "municiones", "balas", "gatling", "ammo" },
-            ["Missile200mm"] = new[] { "municion", "munición", "municiones", "misil", "misiles", "cohete", "cohetes", "missile" },
-            ["Rocket200mm"] = new[] { "municion", "munición", "municiones", "cohete", "cohetes", "rocket" },
-            ["AutocannonAmmo"] = new[] { "municion", "munición", "municiones", "autocannon", "cañon", "cañón" },
-            ["ArtilleryAmmo"] = new[] { "municion", "munición", "municiones", "artilleria", "artillería", "artillery" },
-            ["RailgunAmmo"] = new[] { "municion", "munición", "municiones", "railgun", "rieles" },
-            ["LargeGatlingAmmo"] = new[] { "municion", "munición", "municiones", "gatling", "grande" },
-            ["SmallGatlingAmmo"] = new[] { "municion", "munición", "municiones", "gatling", "pequeño" },
+            // MUNICIÓN DE NAVES/TORRETAS
+            ["GatlingAmmo"]      = new[] { "municion", "munición", "municiones", "balas", "gatling", "ammo" },
+            ["Missile200mm"]     = new[] { "misil", "misiles", "cohete", "cohetes", "missile" },
+            ["AutocannonAmmo"]   = new[] { "autocannon", "cañon automatico", "cañón automático" },
+            ["ArtilleryAmmo"]    = new[] { "artilleria", "artillería", "artillery" },
+            ["RailgunAmmo"]      = new[] { "railgun", "rieles" },
 
-            // ============================================================
             // MINERALES
-            // ============================================================
-            ["IronOre"] = new[] { "hierro", "mineral", "minerales", "iron", "ironore" },
-            ["CobaltOre"] = new[] { "cobalto", "mineral", "minerales", "cobalt", "cobaltore" },
-            ["GoldOre"] = new[] { "oro", "mineral", "minerales", "gold", "goldore" },
-            ["SilverOre"] = new[] { "plata", "mineral", "minerales", "silver", "silverore" },
-            ["NickelOre"] = new[] { "niquel", "níquel", "mineral", "minerales", "nickel", "nickelore" },
-            ["PlatinumOre"] = new[] { "platino", "mineral", "minerales", "platinum", "platinumore" },
-            ["SiliconOre"] = new[] { "silicio", "mineral", "minerales", "silicon", "siliconore" },
-            ["StoneOre"] = new[] { "piedra", "mineral", "minerales", "stone", "stoneore" },
-            ["Ice"] = new[] { "hielo", "ice" },
-            ["UraniumOre"] = new[] { "uranio", "mineral", "minerales", "uranium", "uraniumore" },
+            ["IronOre"]     = new[] { "mineral de hierro", "hierro", "ironore" },
+            ["CobaltOre"]   = new[] { "mineral de cobalto", "cobalto", "cobaltore" },
+            ["GoldOre"]     = new[] { "mineral de oro", "oro", "goldore" },
+            ["SilverOre"]   = new[] { "mineral de plata", "plata", "silverore" },
+            ["NickelOre"]   = new[] { "mineral de niquel", "niquel", "níquel", "nickelore" },
+            ["PlatinumOre"] = new[] { "mineral de platino", "platino", "platinumore" },
+            ["SiliconOre"]  = new[] { "mineral de silicio", "silicio", "siliconore" },
+            ["StoneOre"]    = new[] { "piedra", "roca", "stone", "stoneore" },
+            ["Ice"]         = new[] { "hielo", "ice" },
+            ["UraniumOre"]  = new[] { "mineral de uranio", "uranio", "uraniumore" },
 
-            // ============================================================
             // LINGOTES
-            // ============================================================
-            ["Iron"] = new[] { "hierro", "lingote", "lingotes", "iron", "ironingot" },
-            ["Cobalt"] = new[] { "cobalto", "lingote", "lingotes", "cobalt", "cobaltingot" },
-            ["Gold"] = new[] { "oro", "lingote", "lingotes", "gold", "goldingot" },
-            ["Silver"] = new[] { "plata", "lingote", "lingotes", "silver", "silveringot" },
-            ["Nickel"] = new[] { "niquel", "níquel", "lingote", "lingotes", "nickel", "nickelingot" },
-            ["Platinum"] = new[] { "platino", "lingote", "lingotes", "platinum", "platinumingot" },
-            ["Silicon"] = new[] { "silicio", "lingote", "lingotes", "silicon", "siliconingot" },
-            ["Magnesium"] = new[] { "magnesio", "lingote", "lingotes", "magnesium", "magnesiumingot" },
-            ["Uranium"] = new[] { "uranio", "lingote", "lingotes", "uranium", "uraniumingot" },
-
-            // ============================================================
-            // HERRAMIENTAS
-            // ============================================================
-            ["WelderItem"] = new[] { "soldador", "soldar", "herramienta", "welder" },
-            ["Welder2Item"] = new[] { "soldador", "soldar", "herramienta", "welder" },
-            ["Welder3Item"] = new[] { "soldador", "soldar", "herramienta", "welder" },
-            ["Welder4Item"] = new[] { "soldador", "soldar", "herramienta", "welder" },
-            ["AngleGrinderItem"] = new[] { "amoladora", "esmeril", "herramienta", "grinder" },
-            ["AngleGrinder2Item"] = new[] { "amoladora", "esmeril", "herramienta", "grinder" },
-            ["AngleGrinder3Item"] = new[] { "amoladora", "esmeril", "herramienta", "grinder" },
-            ["AngleGrinder4Item"] = new[] { "amoladora", "esmeril", "herramienta", "grinder" },
-            ["HandDrillItem"] = new[] { "taladro", "perforadora", "herramienta", "drill" },
-            ["HandDrill2Item"] = new[] { "taladro", "perforadora", "herramienta", "drill" },
-            ["HandDrill3Item"] = new[] { "taladro", "perforadora", "herramienta", "drill" },
-            ["HandDrill4Item"] = new[] { "taladro", "perforadora", "herramienta", "drill" },
-            ["CubePlacerItem"] = new[] { "bloque", "bloques", "constructor", "cube", "placer" },
-            ["CutterItem"] = new[] { "cortador", "cortar", "cutter" },
-            ["PackageItem"] = new[] { "paquete", "paquetes", "package" },
-
-            // ============================================================
-            // ARMAS
-            // ============================================================
-            ["AutomaticRifleItem"] = new[] { "rifle", "gatling", "arma", "fusil", "automatic" },
-            ["PreciseAutomaticRifleItem"] = new[] { "rifle", "preciso", "arma", "fusil", "precise" },
-            ["UltimateAutomaticRifleItem"] = new[] { "rifle", "francotirador", "sniper", "arma", "fusil", "ultimate" },
-            ["RocketLauncherItem"] = new[] { "lanzacohetes", "cohetes", "arma", "rocket", "launcher" },
-            ["BasicHandheldLauncherItem"] = new[] { "lanzagranadas", "granadas", "arma", "launcher", "grenade" },
-            ["AdvancedHandheldLauncherItem"] = new[] { "lanzagranadas", "granadas", "arma", "launcher", "advanced" },
-            ["EliteHandheldLauncherItem"] = new[] { "lanzagranadas", "granadas", "arma", "launcher", "elite" },
-
-            // ============================================================
-            // BOMBONAS
-            // ============================================================
-            ["HydrogenBottle"] = new[] { "bombona", "botella", "hidrogeno", "hidrógeno", "h2", "gas", "bottle" },
-            ["OxygenBottle"] = new[] { "bombona", "botella", "oxigeno", "oxígeno", "o2", "gas", "bottle" },
-
-            // ============================================================
-            // HERRAMIENTAS DE MANO / OTROS
-            // ============================================================
-            ["AutomaticRifleGunItem"] = new[] { "rifle", "arma" },
-            ["PreciseAutomaticRifleGunItem"] = new[] { "rifle", "arma" },
-            ["UltimateAutomaticRifleGunItem"] = new[] { "rifle", "arma" },
-            ["RocketLauncherGunItem"] = new[] { "lanzacohetes", "arma" },
-            ["BasicHandheldLauncherGunItem"] = new[] { "lanzagranadas", "arma" },
-            ["AdvancedHandheldLauncherGunItem"] = new[] { "lanzagranadas", "arma" },
-            ["EliteHandheldLauncherGunItem"] = new[] { "lanzagranadas", "arma" },
-            ["WelderGunItem"] = new[] { "soldador", "herramienta" },
-            ["AngleGrinderGunItem"] = new[] { "amoladora", "herramienta" },
-            ["HandDrillGunItem"] = new[] { "taladro", "herramienta" },
-            ["CubePlacerGunItem"] = new[] { "constructor", "bloques" },
-
-            // ============================================================
-            // MATERIALES ESPECIALES
-            // ============================================================
-            ["Clang"] = new[] { "clang" },
-            ["Prototech"] = new[] { "prototech" },
+            ["Iron"]      = new[] { "lingote de hierro", "lingotes de hierro", "ironingot" },
+            ["Cobalt"]    = new[] { "lingote de cobalto", "lingotes de cobalto", "cobaltingot" },
+            ["Gold"]      = new[] { "lingote de oro", "lingotes de oro", "goldingot" },
+            ["Silver"]    = new[] { "lingote de plata", "lingotes de plata", "silveringot" },
+            ["Nickel"]    = new[] { "lingote de niquel", "lingotes de niquel", "nickelingot" },
+            ["Platinum"]  = new[] { "lingote de platino", "lingotes de platino", "platinumingot" },
+            ["Silicon"]   = new[] { "lingote de silicio", "lingotes de silicio", "siliconingot" },
+            ["Magnesium"] = new[] { "magnesio", "lingote de magnesio", "magnesiumingot" },
+            ["Uranium"]   = new[] { "lingote de uranio", "lingotes de uranio", "uraniumingot" },
         };
 
         private readonly Dictionary<long, (DateTime ts, Dictionary<string, ItemAggregate> agg)> _inventoryCache = new();
@@ -200,6 +125,12 @@ namespace ClientPlugin
         private string TryAnswerLocalQuery(string order, MyCubeGrid grid)
         {
             if (grid == null || string.IsNullOrWhiteSpace(order)) return null;
+
+            string lower = RemoveAccents(order.ToLowerInvariant());
+            if (lower.Contains("suelda") || lower.Contains("soldar") || lower.Contains("repara") ||
+                lower.Contains("amola") || lower.Contains("amolar") || lower.Contains("mina") ||
+                lower.Contains("minar") || lower.Contains("construye") || lower.Contains("proyeccion"))
+                return null;
 
             var gas = TryAnswerGasQuery(order, grid);
             if (gas != null) return gas;
@@ -256,7 +187,6 @@ namespace ClientPlugin
         {
             var lower = RemoveAccents((order ?? "").ToLowerInvariant());
 
-            // No interceptar órdenes de fabricación/construcción ni preguntas sobre reglas/recetas/catálogo del juego
             if (lower.Contains("fabri") || lower.Contains("constru") || lower.Contains("encola") ||
                 lower.Contains("del juego") || lower.Contains("en el juego") ||
                 lower.Contains("existen") || lower.Contains("receta") ||
@@ -285,7 +215,6 @@ namespace ClientPlugin
 
             if (matches.Count == 0)
             {
-                // Si el usuario preguntó por un ítem reconocido del juego pero hay 0 en la nave, confirmarlo en lugar de dejar que el LLM alucine
                 string matchedKnownItem = null;
                 foreach (var kv in ItemSynonyms)
                 {
@@ -504,7 +433,6 @@ namespace ClientPlugin
 
         private static readonly Dictionary<string, string> BlueprintAliases = new(StringComparer.OrdinalIgnoreCase)
         {
-
             // Herramientas de mano
             ["Welder"]          = "Position0090_Welder",
             ["WelderItem"]      = "Position0090_Welder",
@@ -544,6 +472,7 @@ namespace ClientPlugin
             ["UltimateAutomaticRifleItem"]   = "Position0070_UltimateAutomaticRifle",
 
             ["RocketLauncher"]               = "Position0080_RocketLauncher",
+            ["RocketLauncherItem"]           = "Position0080_RocketLauncher",
             ["BasicHandHeldLauncherItem"]    = "Position0080_RocketLauncher",
             ["AdvancedHandHeldLauncherItem"] = "Position0090_AdvancedHandHeldLauncher",
 
@@ -560,81 +489,46 @@ namespace ClientPlugin
             ["OxygenBottle"]   = "Position0010_OxygenBottle",
             ["HydrogenBottle"] = "Position0020_HydrogenBottle",
             ["Datapad"]        = "Position0040_Datapad",
+
             // Componentes
-            ["SteelPlate"] = "SteelPlate",
-            ["Construction"] = "ConstructionComponent",
-            ["ConstructionComponent"] = "ConstructionComponent",
-            ["InteriorPlate"] = "InteriorPlate",
-            ["MetalGrid"] = "MetalGrid",
-            ["LargeTube"] = "LargeTube",
-            ["SteelPipeLarge"] = "LargeTube",
-            ["LargeSteelPipe"] = "LargeTube",
-            ["SmallTube"] = "SmallTube",
-            ["SteelPipe"] = "SmallTube",
-            ["SteelTube"] = "SmallTube",
-            ["Motor"] = "MotorComponent",
-            ["MotorComponent"] = "MotorComponent",
-            ["Display"] = "Display",
-            ["Computer"] = "ComputerComponent",
-            ["ComputerComponent"] = "ComputerComponent",
-            ["SolarCell"] = "SolarCell",
-            ["PowerCell"] = "PowerCell",
+            ["SteelPlate"]                  = "SteelPlate",
+            ["Construction"]                = "ConstructionComponent",
+            ["ConstructionComponent"]       = "ConstructionComponent",
+            ["InteriorPlate"]               = "InteriorPlate",
+            ["MetalGrid"]                   = "MetalGrid",
+            ["LargeTube"]                   = "LargeTube",
+            ["SteelPipeLarge"]              = "LargeTube",
+            ["LargeSteelPipe"]              = "LargeTube",
+            ["SmallTube"]                   = "SmallTube",
+            ["SteelPipe"]                   = "SmallTube",
+            ["SteelTube"]                   = "SmallTube",
+            ["Motor"]                       = "MotorComponent",
+            ["MotorComponent"]              = "MotorComponent",
+            ["Display"]                     = "Display",
+            ["Computer"]                    = "ComputerComponent",
+            ["ComputerComponent"]           = "ComputerComponent",
+            ["SolarCell"]                   = "SolarCell",
+            ["PowerCell"]                   = "PowerCell",
             ["RadioCommunicationComponent"] = "RadioCommunication",
-            ["RadioCommunication"] = "RadioCommunication",
-            ["DetectorComponent"] = "Detector",
-            ["Detector"] = "Detector",
-            ["Explosives"] = "ExplosivesComponent",
-            ["ExplosivesComponent"] = "ExplosivesComponent",
-            ["MedicalComponent"] = "MedicalComponent",
-            ["Reactor"] = "ReactorComponent",
-            ["ReactorComponent"] = "ReactorComponent",
-            ["Thrust"] = "ThrustComponent",
-            ["ThrustComponent"] = "ThrustComponent",
-            ["GravityGeneratorComponent"] = "GravityGenerator",
-            ["GravityGenerator"] = "GravityGenerator",
+            ["RadioCommunication"]          = "RadioCommunication",
+            ["DetectorComponent"]           = "Detector",
+            ["Detector"]                    = "Detector",
+            ["Explosives"]                  = "ExplosivesComponent",
+            ["ExplosivesComponent"]         = "ExplosivesComponent",
+            ["MedicalComponent"]            = "MedicalComponent",
+            ["Reactor"]                     = "ReactorComponent",
+            ["ReactorComponent"]            = "ReactorComponent",
+            ["Thrust"]                      = "ThrustComponent",
+            ["ThrustComponent"]             = "ThrustComponent",
+            ["GravityGeneratorComponent"]   = "GravityGenerator",
+            ["GravityGenerator"]            = "GravityGenerator",
 
             // Munición
-            ["GatlingAmmo"] = "NATO_25x184mmMagazine",
-            ["Missile200mm"] = "Missile200mm",
+            ["GatlingAmmo"]    = "NATO_25x184mmMagazine",
+            ["Missile200mm"]   = "Missile200mm",
             ["AutocannonAmmo"] = "AutocannonClip",
-            ["ArtilleryAmmo"] = "LargeCalibreAmmo",
-            ["RailgunAmmo"] = "LargeRailgunAmmo",
-
-            // Bombonas (Blueprints oficiales con prefijo Position)
-            ["OxygenBottle"] = "Position0010_OxygenBottle",
-            ["HydrogenBottle"] = "Position0020_HydrogenBottle",
-
-            // Armas personales
-            ["Pistol"] = "Position0010_SemiAutoPistol",
-            ["SemiAutoPistol"] = "Position0010_SemiAutoPistol",
-            ["FullAutoPistol"] = "Position0020_FullAutoPistol",
-            ["ElitePistol"] = "Position0030_ElitePistol",
-            ["AutomaticRifle"] = "Position0040_AutomaticRifle",
-            ["AutomaticRifleItem"] = "Position0040_AutomaticRifle",
-            ["PreciseAutomaticRifle"] = "Position0050_PreciseAutomaticRifle",
-            ["PreciseAutomaticRifleItem"] = "Position0050_PreciseAutomaticRifle",
-            ["RapidFireAutomaticRifle"] = "Position0060_RapidFireAutomaticRifle",
-            ["UltimateAutomaticRifle"] = "Position0070_UltimateAutomaticRifle",
-            ["UltimateAutomaticRifleItem"] = "Position0070_UltimateAutomaticRifle",
-            ["RocketLauncher"] = "Position0080_RocketLauncher",
-            ["RocketLauncherItem"] = "Position0080_RocketLauncher",
-
-            // Herramientas de mano
-            ["Welder"] = "Position0090_Welder",
-            ["WelderItem"] = "Position0090_Welder",
-            ["Welder2Item"] = "Position0100_Welder2",
-            ["Welder3Item"] = "Position0110_Welder3",
-            ["Welder4Item"] = "Position0120_Welder4",
-            ["AngleGrinder"] = "Position0050_AngleGrinder",
-            ["AngleGrinderItem"] = "Position0050_AngleGrinder",
-            ["AngleGrinder2Item"] = "Position0060_AngleGrinder2",
-            ["AngleGrinder3Item"] = "Position0070_AngleGrinder3",
-            ["AngleGrinder4Item"] = "Position0080_AngleGrinder4",
-            ["HandDrill"] = "Position0010_HandDrill",
-            ["HandDrillItem"] = "Position0010_HandDrill",
-            ["HandDrill2Item"] = "Position0020_HandDrill2",
-            ["HandDrill3Item"] = "Position0030_HandDrill3",
-            ["HandDrill4Item"] = "Position0040_HandDrill4",
+            ["ArtilleryAmmo"]  = "LargeCalibreAmmo",
+            ["RailgunAmmo"]    = "LargeRailgunAmmo",
         };
 
         private static string ResolveItemSubtype(string rawItem)
@@ -728,7 +622,6 @@ namespace ClientPlugin
                         if (bp == null || !bp.Public) continue;
                         string sub = bp.Id.SubtypeName ?? "";
                         if (string.IsNullOrEmpty(sub)) continue;
-                        // Filtrar solo blueprints fabricables por ensambladores (componentes, herramientas, armas, munición, botellas)
                         if (bp.Results == null || bp.Results.Length == 0) continue;
                         string resType = bp.Results[0].Id.TypeId.ToString();
                         if (resType.Contains("Ingot") || resType.Contains("Ore")) continue;
@@ -749,17 +642,14 @@ namespace ClientPlugin
             if (string.IsNullOrWhiteSpace(cleanQuery))
                 return (null, new List<(string, string)>());
 
-            // 1. Revisar memoria aprendida primero
             var learned = GetLearnedBlueprints();
             if (learned.TryGetValue(cleanQuery, out var learnedBp))
                 return (learnedBp, new List<(string, string)>());
 
-            // 2. Revisar alias conocidos
             string sub = ResolveItemSubtype(rawQuery);
             if (BlueprintAliases.TryGetValue(sub, out var knownBp))
                 return (knownBp, new List<(string, string)>());
 
-            // 3. Buscar dinámicamente entre todos los blueprints cargados en Space Engineers (vanilla + mods)
             var allBps = GetAllAssemblerBlueprints();
             var tokens = cleanQuery.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries)
                                    .Where(t => t.Length >= 3)
@@ -784,14 +674,12 @@ namespace ClientPlugin
 
             scored.Sort((a, b) => b.score.CompareTo(a.score));
 
-            // Si el mejor candidato tiene ventaja clara, usarlo y aprenderlo
             if (scored.Count == 1 && scored[0].score >= 70)
                 return (scored[0].subtypeId, new List<(string, string)>());
 
             if (scored.Count > 1 && scored[0].score >= 80 && scored[0].score - scored[1].score >= 35)
                 return (scored[0].subtypeId, new List<(string, string)>());
 
-            // Si hay varios candidatos parecidos, devolver el top 4 para ofrecerlos al capitán
             var topSuggestions = scored.Take(4).Select(s => (s.subtypeId, s.displayName)).ToList();
             return (null, topSuggestions);
         }
@@ -805,7 +693,6 @@ namespace ClientPlugin
 
                 string q = NormalizeForMatch(query ?? "");
 
-                // 1. Consulta de receta / ingredientes de fabricación
                 bool asksRecipe = q.Contains("receta") || q.Contains("materiales lleva") ||
                                   q.Contains("cuesta hacer") || q.Contains("necesito para") ||
                                   q.Contains("hace falta para") || q.Contains("ingredientes");
@@ -837,7 +724,6 @@ namespace ClientPlugin
                         return "Recetas reales del juego: " + string.Join(" | ", recipeMatches);
                 }
 
-                // 2. Consulta de catálogo por categoría (minerales, lingotes, componentes, munición, herramientas)
                 bool filterOres   = q.Contains("mineral") || q.Contains("mena") || q.Contains("ore");
                 bool filterIngots = q.Contains("lingote") || q.Contains("ingot");
                 bool filterComps  = q.Contains("componente") || q.Contains("component");
