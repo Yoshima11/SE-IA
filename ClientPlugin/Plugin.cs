@@ -2,6 +2,7 @@
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Threading.Tasks;
 using Sandbox.Game;
 using Sandbox.Game.Entities;
@@ -102,8 +103,13 @@ namespace ClientPlugin
         private static bool IsEmergencyStopCommand(string text)
         {
             string clean = RemoveAccents((text ?? "").Trim().ToLowerInvariant());
-            return clean == "alto" || clean == "detente" || clean == "para" ||
-                   clean == "parar" || clean == "stop" || clean == "frena";
+            if (clean == "alto" || clean == "detente" || clean == "para" ||
+                clean == "parar" || clean == "stop" || clean == "frena")
+                return true;
+            if (clean.StartsWith("alto ") || clean.StartsWith("para ") ||
+                clean.StartsWith("parar ") || clean.StartsWith("detente "))
+                return true;
+            return false;
         }
 
         public void Update()
@@ -124,7 +130,6 @@ namespace ClientPlugin
                 ProcessActiveMission();
                 CheckGridAlerts();
 
-                // Prioridad máxima: parada de emergencia inmediata incluso si la IA está pensando
                 if (_inputQueue.TryPeek(out var peekOrd) && IsEmergencyStopCommand(peekOrd.Text))
                 {
                     _inputQueue.TryDequeue(out var stopOrd);
@@ -198,6 +203,13 @@ namespace ClientPlugin
 
                 while (_planQueue.TryDequeue(out var plan))
                 {
+                    if (_inferenceBusy)
+                    {
+                        // Re-encolar y salir para no procesar mientras hay inferencia en curso
+                        _planQueue.Enqueue(plan);
+                        break;
+                    }
+
                     var (_, grid) = FindTarget(plan.targetGrid);
                     if (grid == null)
                     {
@@ -205,15 +217,25 @@ namespace ClientPlugin
                         continue;
                     }
 
-                    // Detectar si el LLM pidió un paso de inspección (ReAct)
                     var newObs = TryExecuteInspectActions(plan.planJson, grid);
-                    if (newObs.Count > 0 && plan.step < 3 && !_inferenceBusy)
+                    if (newObs.Count > 0 && plan.step < 3)
                     {
                         string combinedObs = string.IsNullOrWhiteSpace(plan.observations)
                             ? string.Join("\n", newObs)
                             : plan.observations + "\n" + string.Join("\n", newObs);
 
                         Dbg($"[react] Paso {plan.step} -> Observación: {string.Join(" | ", newObs)}");
+
+                        // Guardar el plan original para que el siguiente paso del LLM sepa qué se pidió
+                        // y no se pierda el resto de acciones no-inspect.
+                        var remainingActions = ParseMultipleJsons(plan.planJson)
+                            .Where(a => GetAction(a) != "INSPECT_BLOCK" && GetAction(a) != "INSPECT_INVENTORY")
+                            .ToList();
+                        if (remainingActions.Count > 0 && _mission != null)
+                        {
+                            foreach (var ra in remainingActions)
+                                _mission.PendingStepJsons.Enqueue(ra);
+                        }
 
                         _inferenceBusy = true;
                         string blocksList = BuildAgentEnvironmentContext(grid, plan.orderText);
@@ -229,7 +251,11 @@ namespace ClientPlugin
                                 Dbg($"[planner step {nextStep}] {nextJson}");
                                 _planQueue.Enqueue((nextJson, plan.orderText, plan.targetGrid, nextStep, combinedObs));
                             }
-                            catch (Exception ex) { Dbg("ERROR react task: " + ex); }
+                            catch (Exception ex)
+                            {
+                                Dbg("ERROR react task: " + ex);
+                                AbortMission("Error de inferencia en ReAct.");
+                            }
                             finally { _inferenceBusy = false; }
                         });
                         continue;

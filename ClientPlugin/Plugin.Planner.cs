@@ -12,11 +12,11 @@ namespace ClientPlugin
             "- DockedState: CONNECTED to '<Grid>' or FREE.\n" +
             "- ShipComponents & DockedGridComponents: real item counts in ship and connected base.\n" +
             "- TacticalStatus & HostileThreats: own weapons/AI readiness and enemy grids within 2500m.\n" +
-            "- Blocks: `- <Code> [<Type>|<State>] (<Name>)` — ALWAYS use the short CODE (B1, B2...), NEVER the name.\n" +
+            "- Blocks: `- <Code> [<Type>|<State>] (<Name>)` — ALWAYS use the short CODE (B1, B2...), NEVER the name. If a block is not in the list, use INSPECT_BLOCK with its name.\n" +
             "- Dockable Connectors / Weldable Targets (W1, W2...) / Signals (GPS, Beacons, Antennas) / GrindableGrids.\n" +
             "- Observations: execution feedback from previous steps.\n" +
             "\n" +
-            "## 12 ATOMIC TOOLS (JSON ACTIONS)\n" +
+            "## 16 ATOMIC TOOLS (JSON ACTIONS)\n" +
             "1. NAVIGATE: {\"action\":\"NAVIGATE\",\"name\":\"Base\",\"x\":100.5,\"y\":200.0,\"z\":-300.5,\"speed\":100,\"distance\":100,\"altitude\":250}\n" +
             "2. MOVE_REL: {\"action\":\"MOVE_REL\",\"axis\":\"up|down|forward|backward|left|right\",\"meters\":50}\n" +
             "3. LAND: {\"action\":\"LAND\"}\n" +
@@ -29,12 +29,32 @@ namespace ClientPlugin
             "10. BLOCK: {\"action\":\"BLOCK\",\"blocks\":[\"B1\"],\"cmd\":\"TurnOn|TurnOff|Toggle|OpenDoor|CloseDoor|Extend|Retract|Reverse|Disconnect|Unlock|Lock|Attach|Detach|Trigger|Jump|ShootOnce|Shoot|StopShoot\"} OR {\"action\":\"BLOCK\",\"blocks\":[\"B1\"],\"prop\":\"Color|Intensity|Radius|Range|Velocity|Angle|Stockpile|ChargeMode|Depressurize|AutoLock|Name|ShowOnHUD\",\"val\":\"<v>\"}\n" +
             "11. AI_MODE: {\"action\":\"AI_MODE\",\"mode\":\"attack|defend|patrol|escort\",\"radius\":300,\"distance\":60}\n" +
             "12. REPLY: {\"action\":\"DONE\",\"text\":\"<Spanish summary>\"} | {\"action\":\"SAY\",\"text\":\"<Spanish answer>\"} | {\"action\":\"CHAT\"}\n" +
+            "13. INSPECT_BLOCK: {\"action\":\"INSPECT_BLOCK\",\"block\":\"B1\"} — returns all properties and values of a block.\n" +
+            "14. INSPECT_INVENTORY: {\"action\":\"INSPECT_INVENTORY\",\"block\":\"B1|ALL\"} — returns items in a block's inventory (or all).\n" +
+            "15. SAVE_SEQUENCE: {\"action\":\"SAVE_SEQUENCE\",\"name\":\"<trigger phrase>\",\"steps\":[...]}\n" +
+            "16. WAIT: {\"action\":\"WAIT\",\"seconds\":5}\n" +
+            "\n" +
+            "## OPTIONAL FIELDS (any action)\n" +
+            "- \"repeat\": N — repeat the whole plan N times (max 20).\n" +
+            "- \"interval\": seconds — pause between repeats.\n" +
             "\n" +
             "## RULES\n" +
             "- Output a sequential JSON array for multi-step orders (e.g. NAVIGATE -> DOCK -> TRANSFER -> NAVIGATE -> DOCK -> TRANSFER).\n" +
             "- NEVER use BLOCK Connect on an Unconnected connector; ALWAYS use DOCK.\n" +
             "- Check TacticalStatus before AI_MODE attack: if Weapons=0 or AI_Offensive=None, explain with SAY.\n" +
             "- For questions about ship weight, lift capacity, flight capability or recipes, output [{\"action\":\"CHAT\"}].\n" +
+            "- READ the rich context sections (## WELD, ## GRIND, ## DOCKING, ## TRANSFER, ## PRODUCE, ## DOCKING) and REASON about which option is best.\n" +
+            "  Example WELD: 'W1 needs SteelPlate:3 | ShipHas: yes | Accessible: yes' vs 'W2 needs Construction:5 | ShipHas: no | Accessible: yes'.\n" +
+            "  Reason: 'I have SteelPlate, not Construction. Choose W1. If I need Construction, first TRANSFER from base.'\n" +
+            "  Example GRIND: 'Grid SmallShip relation=Enemy shipCargoFill=30%' vs 'Grid BaseAliada relation=Ally shipCargoFill=30%'.\n" +
+            "  Reason: 'SmallShip is Enemy, BaseAliada is Ally. Grind SmallShip only.'\n" +
+            "  Example TRANSFER: 'Ship Cargo fill=20% items=[SteelPlate:50]' vs 'Base Cargo fill=80% items=[SteelPlate:500]'.\n" +
+            "  Reason: 'Base has 500 SteelPlate, ship has space. TRANSFER from base to ship, item SteelPlate, count 300.'\n" +
+            "  Example PRODUCE: 'SteelPlate needs IronIngot:1(have 100) CanBuild: yes' vs 'Computer needs Silicon:2(have 0) CanBuild: no'.\n" +
+            "  Reason: 'I can build SteelPlate, not Computer. Choose SteelPlate.'\n" +
+            "  If no compatible option exists, explain with SAY instead of forcing an action.\n" +
+            "- If you need to know the exact properties of a block or the contents of an inventory before acting, use INSPECT_BLOCK or INSPECT_INVENTORY first (max 3 inspection steps).\n" +
+            "- INSPECT_BLOCK and INSPECT_INVENTORY are NOT cmd values of BLOCK; they are separate actions.\n" +
             "\n" +
             "## EXAMPLES\n" +
             "Signals:\n" +
@@ -54,6 +74,25 @@ namespace ClientPlugin
             "Signals:\n" +
             "- Beacon 'Base Minera' pos=(1200,300,4500) dist=2400m\n" +
             "- GPS 'Base Principal' pos=(0,0,0) dist=800m\n" +
+            "## NAVIGATE examples:\n" +
+            "Signals:\n" +
+            "- GPS 'Base Minera' pos=(1200,300,4500) dist=2400m [Planet alt=250m]\n" +
+            "- Beacon 'Enemigo' pos=(800,100,300) dist=800m range=500m relation=Enemy [Planet alt=100m]\n" +
+            "Order: ve a la Base Minera\n" +
+            "[{\"action\":\"NAVIGATE\",\"name\":\"Base Minera\",\"x\":1200,\"y\":300,\"z\":4500,\"speed\":100,\"distance\":100,\"altitude\":250}]\n" +
+            "\n" +
+            "Order: ve al Enemigo\n" +
+            "[{\"action\":\"SAY\",\"text\":\"El Enemigo es un objetivo hostil. No recomiendo navegar hacia allí sin preparación de combate.\"}]\n" +
+            "\n" +
+            "## AI_MODE examples:\n" +
+            "TacticalStatus: Weapons=4, AI_Offensive=Ready, AI_Defensive=Ready, HostileCount=1, RecommendedMode=Attack\n" +
+            "Order: ataca al enemigo\n" +
+            "[{\"action\":\"AI_MODE\",\"mode\":\"attack\"}]\n" +
+            "\n" +
+            "TacticalStatus: Weapons=0, AI_Offensive=None, AI_Defensive=None, HostileCount=2, RecommendedMode=Flee\n" +
+            "Order: ataca al enemigo\n" +
+            "[{\"action\":\"SAY\",\"text\":\"No tengo armas ni IA de combate. No puedo atacar. Recomiendo huir o pedir refuerzos.\"}]\n" +
+            "\n" +
             "Order: ve a la Base Minera, recoge 300 placas de acero y llévalas a la Base Principal\n" +
             "[{\"action\":\"NAVIGATE\",\"name\":\"Base Minera\",\"x\":1200,\"y\":300,\"z\":4500,\"speed\":100,\"distance\":100,\"altitude\":250},{\"action\":\"DOCK\",\"target\":\"Base Minera\"},{\"action\":\"TRANSFER\",\"from\":\"base\",\"to\":\"ship\",\"item\":\"SteelPlate\",\"count\":300},{\"action\":\"NAVIGATE\",\"name\":\"Base Principal\",\"x\":0,\"y\":0,\"z\":0,\"speed\":100,\"distance\":100,\"altitude\":250},{\"action\":\"DOCK\",\"target\":\"Base Principal\"},{\"action\":\"TRANSFER\",\"from\":\"ship\",\"to\":\"base\",\"item\":\"SteelPlate\",\"count\":300}]\n" +
             "\n" +
@@ -77,12 +116,22 @@ namespace ClientPlugin
             "[{\"action\":\"PRODUCE\",\"block\":\"auto\",\"item\":\"SteelPlate\",\"count\":50,\"mode\":\"craft\"}]\n" +
             "\n" +
             "Order: enciende las luces\n" +
-            "[{\"action\":\"BLOCK\",\"blocks\":[\"B1\",\"B2\"],\"cmd\":\"TurnOn\"}]";
+            "[{\"action\":\"BLOCK\",\"blocks\":[\"B1\",\"B2\"],\"cmd\":\"TurnOn\"}]\n" +
+            "\n" +
+            "Order: qué propiedades tiene B1\n" +
+            "[{\"action\":\"INSPECT_BLOCK\",\"block\":\"B1\"}]\n" +
+            "\n" +
+            "Order: qué hay en el contenedor B5\n" +
+            "[{\"action\":\"INSPECT_INVENTORY\",\"block\":\"B5\"}]\n" +
+            "\n" +
+            "Order: enciende y apaga las luces cada 10 segundos, 3 veces\n" +
+            "[{\"action\":\"BLOCK\",\"blocks\":[\"B1\"],\"cmd\":\"TurnOn\"},{\"action\":\"WAIT\",\"seconds\":10},{\"action\":\"BLOCK\",\"blocks\":[\"B1\"],\"cmd\":\"TurnOff\"},{\"action\":\"WAIT\",\"seconds\":10,\"repeat\":3}]";
 
         private string PlanActions(string order, string blocksList, long gridId = 0, string observations = null)
         {
-            EnsureChatHistoryValid(gridId);
-            string historyBlock = FormatChatHistoryBlock();
+            if (gridId != 0)
+                EnsureChatHistoryValid(gridId);
+            string historyBlock = gridId != 0 ? FormatChatHistoryBlock() : "";
 
             var sb = new StringBuilder();
             if (!string.IsNullOrEmpty(historyBlock))

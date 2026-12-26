@@ -26,11 +26,15 @@ namespace ClientPlugin
         {
             public long GridId;
             public string GridName;
-            public string Mode; // "NAVIGATE", "MOVE_REL", "DOCK"
+            public string Mode; // "NAVIGATE", "MOVE_REL", "LEVEL", "LAND", "DOCK_SERVO", "WORK_HOVER"
             public string Label;
             public Vector3D FinalTargetPos;
             public DateTime StartedUtc;
-            public bool DockFinalPhaseEntered;
+            public long TargetGridId;
+            public long TargetConnectorId;
+            public int ServoStage; // DOCK_SERVO: 0=Orientar, 1=Centrar(3.5m), 2=Inserción
+            public Vector3D IntegralVelError;
+            public bool IsWeldWork; // WORK_HOVER: true=Weld, false=Grind
         }
 
         private ActiveNativeFlight _activeNativeFlight;
@@ -106,6 +110,36 @@ namespace ClientPlugin
                 ctrl.DampenersOverride = true;
         }
 
+        private static void ReleaseManualFlightOverrides(List<MyCubeBlock> blocks, bool enableDampeners = true)
+        {
+            foreach (var g in blocks.OfType<Sandbox.ModAPI.IMyGyro>())
+            {
+                g.GyroOverride = false;
+                g.Pitch = 0f; g.Yaw = 0f; g.Roll = 0f;
+            }
+            foreach (var t in blocks.OfType<Sandbox.ModAPI.IMyThrust>())
+                t.ThrustOverride = 0f;
+            if (enableDampeners)
+            {
+                foreach (var c in blocks.OfType<Sandbox.ModAPI.IMyShipController>().Where(c => c.IsFunctional))
+                    c.DampenersOverride = true;
+            }
+        }
+
+        private static void PrepareShipForFlight(List<MyCubeBlock> blocks)
+        {
+            foreach (var gear in blocks.OfType<SpaceEngineers.Game.ModAPI.Ingame.IMyLandingGear>())
+            {
+                if (gear.AutoLock) gear.AutoLock = false;
+                if (gear.IsLocked) gear.Unlock();
+            }
+            foreach (var conn in blocks.OfType<Sandbox.ModAPI.IMyShipConnector>())
+            {
+                if (conn.Status == MyShipConnectorStatus.Connected)
+                    conn.Disconnect();
+            }
+        }
+
         private static List<MyWaypointInfo> BuildSafePlanetPath(Vector3D startPos, Vector3D endPos, string finalLabel, double clearanceMeters)
         {
             var route = new List<MyWaypointInfo>();
@@ -171,6 +205,7 @@ namespace ClientPlugin
             return route;
         }
 
+        // === 1. MACRO-VUELO NATIVO (NAVIGATE / PATROL) ===
         private bool SetNativeAiWaypoint(
             MyCubeGrid grid,
             Vector3D worldTarget,
@@ -196,36 +231,24 @@ namespace ClientPlugin
                 return false;
             }
 
+            ReleaseManualFlightOverrides(blocks, true);
             ConfigureAiClusterExclusivity(blocks, loopPatrol ? AiRoleMode.Patrol : AiRoleMode.Waypoint);
-
-            // Desbloquear trenes y desconectar conectores antes de iniciar cualquier vuelo
-            foreach (var gear in blocks.OfType<SpaceEngineers.Game.ModAPI.Ingame.IMyLandingGear>())
-            {
-                if (gear.AutoLock) gear.AutoLock = false;
-                if (gear.IsLocked) gear.Unlock();
-            }
-            foreach (var conn in blocks.OfType<Sandbox.ModAPI.IMyShipConnector>())
-            {
-                if (conn.Status == MyShipConnectorStatus.Connected)
-                    conn.Disconnect();
-            }
+            PrepareShipForFlight(blocks);
 
             ai.Flight.Enabled = true;
             ai.Flight.SpeedLimit = MathHelper.Clamp(speedLimit, 1f, 100f);
             ai.Flight.CollisionAvoidance = collisionAvoidance;
             ai.Flight.PrecisionMode = precisionMode;
             ai.Flight.AlignToPGravity = true;
-            float safeMinAlt = minAltitude > 0f ? Math.Max(minAltitude, 150f) : 200f;
             if (ai.Flight.GetProperty("MinimalMinAltitude") != null)
                 ai.Flight.SetValueFloat("MinimalMinAltitude", 0f);
 
-            List<MyWaypointInfo> waypointsToLoad;
-            if (customWaypoints != null)
-                waypointsToLoad = customWaypoints.ToList();
-            else if (!loopPatrol && collisionAvoidance && !precisionMode)
-                waypointsToLoad = BuildSafePlanetPath(grid.WorldMatrix.Translation, worldTarget, label, safeMinAlt);
-            else
-                waypointsToLoad = new List<MyWaypointInfo> { new MyWaypointInfo(label, worldTarget) };
+            float safeMinAlt = minAltitude > 0f ? Math.Max(minAltitude, 150f) : 200f;
+            List<MyWaypointInfo> waypointsToLoad = customWaypoints != null
+                ? customWaypoints.ToList()
+                : (!loopPatrol && collisionAvoidance && !precisionMode
+                    ? BuildSafePlanetPath(grid.WorldMatrix.Translation, worldTarget, label, safeMinAlt)
+                    : new List<MyWaypointInfo> { new MyWaypointInfo(label, worldTarget) });
 
             var flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
             ai.Recorder.Enabled = true;
@@ -287,25 +310,17 @@ namespace ClientPlugin
 
                     cType.GetMethod("Play", flags)?.Invoke(comp, null);
 
-                    if (!loopPatrol)
+                    _activeNativeFlight = loopPatrol ? null : new ActiveNativeFlight
                     {
-                        _activeNativeFlight = new ActiveNativeFlight
-                        {
-                            GridId = grid.EntityId,
-                            GridName = grid.DisplayName,
-                            Mode = flightModeTag,
-                            Label = label,
-                            FinalTargetPos = waypointsToLoad.Last().Coords,
-                            StartedUtc = DateTime.UtcNow,
-                            DockFinalPhaseEntered = false
-                        };
-                    }
-                    else
-                    {
-                        _activeNativeFlight = null;
-                    }
+                        GridId = grid.EntityId,
+                        GridName = grid.DisplayName,
+                        Mode = flightModeTag,
+                        Label = label,
+                        FinalTargetPos = waypointsToLoad.Last().Coords,
+                        StartedUtc = DateTime.UtcNow
+                    };
 
-                    Dbg($"[NativeAI] Ruta activa ({flightModeTag}) -> '{label}' ({waypointsToLoad.Count} waypoints)");
+                    Dbg($"[NativeAI] Macro-ruta ({flightModeTag}) -> '{label}' ({waypointsToLoad.Count} waypoints)");
                     return true;
                 }
             }
@@ -314,9 +329,126 @@ namespace ClientPlugin
             return false;
         }
 
-        /// <summary>
-        /// Supervisa directamente el estado de AI Recorder en el plugin sin depender de radios duplicados en el PB.
-        /// </summary>
+        // === 2. MANIOBRAS DE PRECISIÓN A 60 HZ (MOVE_REL / LAND / LEVEL / DOCK / WORK_HOVER) ===
+        private bool StartPrecisionManeuver(
+            MyCubeGrid grid,
+            string mode,
+            Vector3D targetPos,
+            string label,
+            out string error,
+            long targetGridId = 0,
+            long targetConnectorId = 0,
+            bool isWeldWork = true)
+        {
+            error = "";
+            if (grid == null) { error = "Grilla no válida"; return false; }
+
+            var blocks = GetConstructBlocks(grid).ToList();
+            var ctrl = blocks.OfType<Sandbox.ModAPI.IMyShipController>().FirstOrDefault(c => c.IsFunctional);
+            if (ctrl == null)
+            {
+                error = "No hay cabina o control remoto operativo en la nave";
+                return false;
+            }
+
+            ConfigureAiClusterExclusivity(blocks, AiRoleMode.Idle);
+
+            if (mode == "LAND")
+            {
+                foreach (var gear in blocks.OfType<SpaceEngineers.Game.ModAPI.Ingame.IMyLandingGear>().Where(g => g.IsFunctional))
+                    gear.AutoLock = true;
+            }
+            else if (mode != "LEVEL" && mode != "WORK_HOVER")
+            {
+                PrepareShipForFlight(blocks);
+            }
+
+            _activeNativeFlight = new ActiveNativeFlight
+            {
+                GridId = grid.EntityId,
+                GridName = grid.DisplayName,
+                Mode = mode,
+                Label = label,
+                FinalTargetPos = targetPos,
+                StartedUtc = DateTime.UtcNow,
+                TargetGridId = targetGridId,
+                TargetConnectorId = targetConnectorId,
+                ServoStage = 0,
+                IntegralVelError = Vector3D.Zero,
+                IsWeldWork = isWeldWork
+            };
+
+            Dbg($"[Servo60Hz] Iniciado modo '{mode}' -> '{label}'");
+            return true;
+        }
+
+        private static bool ApplyHorizonLeveling60Hz(MyCubeGrid grid, Sandbox.ModAPI.IMyShipController ctrl, List<MyCubeBlock> blocks, Vector3D grav)
+        {
+            if (grav.LengthSquared() < 0.01) return true;
+
+            Vector3D planetUp = -Vector3D.Normalize(grav);
+            Vector3D curUp = ctrl.WorldMatrix.Up;
+            Vector3D rotError = Vector3D.Cross(curUp, planetUp);
+            Vector3D angVel = grid.Physics != null ? (Vector3D)grid.Physics.AngularVelocity : Vector3D.Zero;
+            Vector3D targetRot = (rotError * 3.2) - (angVel * 1.6);
+
+            foreach (var g in blocks.OfType<Sandbox.ModAPI.IMyGyro>().Where(g => g.IsWorking))
+            {
+                g.GyroOverride = true;
+                g.Pitch = (float)MathHelper.Clamp(Vector3D.Dot(targetRot, g.WorldMatrix.Left),    -1.2, 1.2);
+                g.Yaw   = (float)MathHelper.Clamp(Vector3D.Dot(targetRot, g.WorldMatrix.Down),    -1.2, 1.2);
+                g.Roll  = (float)MathHelper.Clamp(Vector3D.Dot(targetRot, g.WorldMatrix.Forward), -1.2, 1.2);
+            }
+
+            return Vector3D.Distance(curUp, planetUp) < 0.025 && angVel.Length() < 0.04;
+        }
+
+        private static void ApplyServoThrust60Hz(MyCubeGrid grid, Sandbox.ModAPI.IMyShipController ctrl, List<MyCubeBlock> blocks, Vector3D desiredVel, Vector3D grav, ref Vector3D integralErr)
+        {
+            Vector3D curVel = grid.Physics != null ? (Vector3D)grid.Physics.LinearVelocity : Vector3D.Zero;
+            Vector3D velError = desiredVel - curVel;
+
+            // Si el error de velocidad invierte su dirección respecto al integral acumulado, limpiar el integral para no frenar el descenso
+            if (Vector3D.Dot(velError, integralErr) < 0)
+                integralErr *= 0.2;
+
+            integralErr += velError * (1.0 / 60.0);
+            if (integralErr.Length() > 2.5)
+                integralErr = Vector3D.Normalize(integralErr) * 2.5;
+
+            Vector3D reqAccel = (velError * 3.0) + (integralErr * 1.5) - grav;
+            double mass = Math.Max(500.0, grid.Physics?.Mass ?? 1000.0);
+            Vector3D reqForceN = reqAccel * mass;
+
+            foreach (var c in blocks.OfType<Sandbox.ModAPI.IMyShipController>().Where(c => c.IsFunctional))
+                c.DampenersOverride = false;
+
+            var thrusters = blocks.OfType<Sandbox.ModAPI.IMyThrust>().Where(t => t.IsWorking).ToList();
+            foreach (var t in thrusters)
+            {
+                Vector3D pushDir = t.WorldMatrix.Backward;
+                double fAlong = Vector3D.Dot(reqForceN, pushDir);
+                if (fAlong > 1.0 && t.MaxEffectiveThrust > 1.0)
+                {
+                    double totalCap = 0.0;
+                    foreach (var t2 in thrusters)
+                    {
+                        double d2 = Vector3D.Dot(t2.WorldMatrix.Backward, pushDir);
+                        if (d2 > 0.7) totalCap += t2.MaxEffectiveThrust * d2;
+                    }
+                    float pct = (float)MathHelper.Clamp(fAlong / Math.Max(1.0, totalCap), 0.002, 1.0);
+                    t.Enabled = true;
+                    t.ThrustOverridePercentage = pct;
+                }
+                else
+                {
+                    t.Enabled = true;
+                    t.ThrustOverride = 1f;
+                }
+            }
+        }
+
+        // === BUCLE PRINCIPAL A 60 HZ ===
         private void ProcessNativeAiFlightMonitor()
         {
             if (_activeNativeFlight == null) return;
@@ -328,49 +460,137 @@ namespace ClientPlugin
                 return;
             }
 
-            // Esperar al menos 1.2s desde el inicio para que AI Recorder arranque Play
-            if ((DateTime.UtcNow - _activeNativeFlight.StartedUtc).TotalSeconds < 1.2)
-                return;
-
             var blocks = GetConstructBlocks(grid).ToList();
-            var ai = new NativeAiCluster(blocks);
-            if (ai.Flight == null || ai.Recorder == null)
+            var ctrl = blocks.OfType<Sandbox.ModAPI.IMyShipController>().FirstOrDefault(c => c.IsFunctional);
+            if (ctrl == null)
             {
                 _activeNativeFlight = null;
+                StopNativeAi(grid);
                 return;
             }
 
-            // Regulador dinámico de velocidad según proximidad al suelo o estructuras
-            var shipPos = grid.WorldMatrix.Translation;
-            double minClearance = 999.0;
+            var grav = Sandbox.Game.GameSystems.MyGravityProviderSystem.CalculateNaturalGravityInPoint(grid.WorldMatrix.Translation);
+            double gravMag = grav.Length();
+            bool hasGrav = gravMag > 0.01;
+            string mode = _activeNativeFlight.Mode;
 
-            var planet = MyGamePruningStructure.GetClosestPlanet(shipPos);
-            if (planet != null)
+            // --- A. NIVELADO HORIZONTAL (LEVEL) ---
+            if (mode == "LEVEL")
             {
-                var surfPt = planet.GetClosestSurfacePointGlobal(ref shipPos);
-                double alt = Vector3D.Distance(shipPos, surfPt);
-                if (alt < minClearance) minClearance = alt;
+                bool leveled = ApplyHorizonLeveling60Hz(grid, ctrl, blocks, grav);
+                if (leveled || (DateTime.UtcNow - _activeNativeFlight.StartedUtc).TotalSeconds > 2.5)
+                {
+                    string lbl = _activeNativeFlight.Label;
+                    _activeNativeFlight = null;
+                    StopNativeAi(grid);
+                    OnNativeFlightCompleted(grid, string.IsNullOrEmpty(lbl) ? "Nave nivelada con el horizonte." : lbl);
+                }
+                return;
             }
 
-            var sphere = new BoundingSphereD(shipPos, 60.0);
-            var nearbyEnts = new List<VRage.Game.Entity.MyEntity>();
-            MyGamePruningStructure.GetAllTopMostEntitiesInSphere(ref sphere, nearbyEnts);
-            foreach (var ent in nearbyEnts)
+            // --- B. DESPLAZAMIENTO RELATIVO PRECISO (MOVE_REL) ---
+            if (mode == "MOVE_REL")
             {
-                if (!(ent is MyCubeGrid otherGrid) || otherGrid == grid) continue;
-                if (MyCubeGridGroups.Static?.Mechanical?.GetGroup(grid)?.Nodes.Any(n => n.NodeData == otherGrid) == true)
-                    continue;
+                ApplyHorizonLeveling60Hz(grid, ctrl, blocks, grav);
+                Vector3D toGoal = _activeNativeFlight.FinalTargetPos - ctrl.GetPosition();
+                double dist = toGoal.Length();
 
-                double dBox = otherGrid.PositionComp.WorldAABB.Distance(shipPos);
-                if (dBox < minClearance) minClearance = dBox;
+                if (dist <= 0.35 && (grid.Physics?.LinearVelocity.Length() ?? 0f) < 0.25f)
+                {
+                    string lbl = _activeNativeFlight.Label;
+                    _activeNativeFlight = null;
+                    StopNativeAi(grid);
+                    OnNativeFlightCompleted(grid, $"Desplazamiento '{lbl}' completado.");
+                    return;
+                }
+
+                Vector3D desiredVel = dist > 0.02
+                    ? (toGoal / dist) * MathHelper.Clamp(dist * 0.85, 0.3, 18.0)
+                    : Vector3D.Zero;
+                ApplyServoThrust60Hz(grid, ctrl, blocks, desiredVel, grav, ref _activeNativeFlight.IntegralVelError);
+                return;
             }
 
-            var flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
-
-            if (_activeNativeFlight.Mode == "DOCK")
+            // --- C. ATERRIZAJE PARABÓLICO + ANTI-DESLIZAMIENTO (LAND) ---
+            if (mode == "LAND")
             {
-                var myConn = blocks.OfType<Sandbox.ModAPI.IMyShipConnector>().FirstOrDefault(c => c.IsFunctional);
-                if (myConn == null)
+                ApplyHorizonLeveling60Hz(grid, ctrl, blocks, grav);
+
+                foreach (var g in blocks.OfType<SpaceEngineers.Game.ModAPI.Ingame.IMyLandingGear>().Where(g => g.IsFunctional))
+                {
+                    if (g.IsLocked || g.LockMode == SpaceEngineers.Game.ModAPI.Ingame.LandingGearMode.ReadyToLock)
+                    {
+                        g.Lock();
+                        if (g.IsLocked)
+                        {
+                            _activeNativeFlight = null;
+                            StopNativeAi(grid);
+                            OnNativeFlightCompleted(grid, "Aterrizaje completado. Trenes de aterrizaje anclados.");
+                            return;
+                        }
+                    }
+                }
+
+                Vector3D downDir = hasGrav ? ((Vector3D)grav / gravMag) : ctrl.WorldMatrix.Down;
+                double surfAlt = 99.0;
+                if (hasGrav)
+                {
+                    var planet = MyGamePruningStructure.GetClosestPlanet(grid.WorldMatrix.Translation);
+                    if (planet != null)
+                    {
+                        var shipPos = grid.WorldMatrix.Translation;
+                        var surfPt = planet.GetClosestSurfacePointGlobal(ref shipPos);
+                        surfAlt = Vector3D.Distance(shipPos, surfPt);
+                    }
+                }
+
+                Vector3D curVel = grid.Physics != null ? (Vector3D)grid.Physics.LinearVelocity : Vector3D.Zero;
+                double vertSpeed = Vector3D.Dot(curVel, downDir);
+                double horizSpeed = (curVel - downDir * vertSpeed).Length();
+
+                if ((DateTime.UtcNow - _activeNativeFlight.StartedUtc).TotalSeconds > 1.0 &&
+                    (!hasGrav || (surfAlt <= 3.5 && Math.Abs(vertSpeed) < 0.35)))
+                {
+                    _activeNativeFlight = null;
+                    StopNativeAi(grid);
+                    OnNativeFlightCompleted(grid, horizSpeed > 0.6
+                        ? "Aterrizaje detenido sobre ladera inclinada; amortiguadores activados."
+                        : "Aterrizaje completado. Nave posada y estabilizada.");
+                    return;
+                }
+
+                // Velocidad segura según masa, potencia real hacia abajo y gravedad
+                double mass = Math.Max(500.0, grid.Physics?.Mass ?? 1000.0);
+                double upThrustN = 0.0;
+                Vector3D upDir = -downDir;
+                foreach (var t in blocks.OfType<Sandbox.ModAPI.IMyThrust>().Where(t => t.IsWorking))
+                {
+                    double align = Vector3D.Dot(t.WorldMatrix.Backward, upDir);
+                    if (align > 0.3) upThrustN += t.MaxEffectiveThrust * align;
+                }
+                double maxBrakeAccel = Math.Max(1.0, ((upThrustN / mass) - gravMag) * 0.65);
+                double safeH = Math.Max(0.0, surfAlt - 3.5);
+                double descSpeed = MathHelper.Clamp(Math.Sqrt(2.0 * maxBrakeAccel * safeH), 1.5, 90.0);
+
+                ApplyServoThrust60Hz(grid, ctrl, blocks, downDir * descSpeed, grav, ref _activeNativeFlight.IntegralVelError);
+                return;
+            }
+
+            // --- D. ACOPLAMIENTO SERVO DE 3 ETAPAS (DOCK_SERVO) ---
+            if (mode == "DOCK_SERVO")
+            {
+                var myConn = blocks.OfType<Sandbox.ModAPI.IMyShipConnector>()
+                    .Where(c => c.IsFunctional)
+                    .OrderByDescending(c => c.Status == MyShipConnectorStatus.Connected ? 2 :
+                                            c.Status == MyShipConnectorStatus.Connectable ? 1 : 0)
+                    .FirstOrDefault();
+
+                var targetGrid = MyEntities.GetEntityById(_activeNativeFlight.TargetGridId) as MyCubeGrid;
+                var targetConn = targetGrid?.GetFatBlocks<MyCubeBlock>()
+                    .OfType<Sandbox.ModAPI.IMyShipConnector>()
+                    .FirstOrDefault(c => c.EntityId == _activeNativeFlight.TargetConnectorId);
+
+                if (myConn == null || targetConn == null)
                 {
                     _activeNativeFlight = null;
                     StopNativeAi(grid);
@@ -399,84 +619,164 @@ namespace ClientPlugin
                     }
                 }
 
-                // Coordenada real de la cara del conector destino (guardada en FinalTargetPos)
-                Vector3D targetConnSurface = _activeNativeFlight.FinalTargetPos;
-                double distToConn = Vector3D.Distance(myConn.GetPosition(), targetConnSurface);
-
-                if (!_activeNativeFlight.DockFinalPhaseEntered && distToConn <= 18.0)
+                if ((DateTime.UtcNow - _activeNativeFlight.StartedUtc).TotalSeconds > 45.0)
                 {
-                    _activeNativeFlight.DockFinalPhaseEntered = true;
+                    string dockLabel = _activeNativeFlight.Label;
+                    _activeNativeFlight = null;
+                    StopNativeAi(grid);
+                    AbortChainWithExplanation($"Acoplamiento con '{dockLabel}'", "Tiempo de espera agotado durante la alineación final.");
+                    return;
+                }
 
-                    Vector3D liveOffset = ai.Flight.WorldMatrix.Translation - myConn.WorldMatrix.Translation;
-                    Vector3D exactFlightGoal = targetConnSurface + liveOffset;
+                Vector3D destFwd = targetConn.WorldMatrix.Forward;
+                Vector3D wantConnFwd = -destFwd;
+                Vector3D curConnFwd = myConn.WorldMatrix.Forward;
+                Vector3D planetUp = hasGrav ? (-(Vector3D)grav / gravMag) : ctrl.WorldMatrix.Up;
 
-                    ai.Flight.CollisionAvoidance = false;
-                    ai.Flight.AlignToPGravity = false; // Desactiva el rebote de altitud mínima contra el suelo planetario
-                    ai.Flight.PrecisionMode = true;
-                    ai.Flight.SpeedLimit = 2.5f;
+                Vector3D rotError = Vector3D.Dot(curConnFwd, wantConnFwd) < -0.80
+                    ? (Math.Abs(Vector3D.Dot(wantConnFwd, planetUp)) >= 0.7 ? ctrl.WorldMatrix.Right : planetUp)
+                    : Vector3D.Cross(curConnFwd, wantConnFwd);
 
-                    if (ai.Recorder.Components != null)
+                if (hasGrav && Math.Abs(Vector3D.Dot(wantConnFwd, planetUp)) < 0.7)
+                    rotError += Vector3D.Cross(ctrl.WorldMatrix.Up, planetUp) * 1.5;
+
+                double rotErrMag = rotError.Length();
+                Vector3D angVel = grid.Physics != null ? (Vector3D)grid.Physics.AngularVelocity : Vector3D.Zero;
+                Vector3D targetRot = (rotError * 3.5) - (angVel * 1.8);
+
+                foreach (var g in blocks.OfType<Sandbox.ModAPI.IMyGyro>().Where(g => g.IsWorking))
+                {
+                    g.GyroOverride = true;
+                    g.Pitch = (float)MathHelper.Clamp(Vector3D.Dot(targetRot, g.WorldMatrix.Left),    -1.2, 1.2);
+                    g.Yaw   = (float)MathHelper.Clamp(Vector3D.Dot(targetRot, g.WorldMatrix.Down),    -1.2, 1.2);
+                    g.Roll  = (float)MathHelper.Clamp(Vector3D.Dot(targetRot, g.WorldMatrix.Forward), -1.2, 1.2);
+                }
+
+                Vector3D myFace = GetConnectorTipPosition(myConn);
+                Vector3D destFace = GetConnectorTipPosition(targetConn) - (planetUp * 1.0);
+
+                Vector3D fromDestFace = myFace - destFace;
+                double axialDist = Vector3D.Dot(fromDestFace, destFwd);
+                Vector3D lateralVec = fromDestFace - (destFwd * axialDist);
+                double lateralErr = lateralVec.Length();
+
+                if (_activeNativeFlight.ServoStage == 0 && rotErrMag < 0.04 && angVel.Length() < 0.05)
+                {
+                    _activeNativeFlight.ServoStage = 1;
+                    _activeNativeFlight.IntegralVelError = Vector3D.Zero;
+                }
+                else if (_activeNativeFlight.ServoStage == 1 && lateralErr < 0.09 && Math.Abs(axialDist - 3.5) < 0.15)
+                {
+                    _activeNativeFlight.ServoStage = 2;
+                }
+                else if (_activeNativeFlight.ServoStage == 2 && lateralErr > 0.35)
+                {
+                    _activeNativeFlight.ServoStage = 1;
+                }
+
+                if (_activeNativeFlight.ServoStage == 0)
+                {
+                    ReleaseManualFlightOverrides(blocks, true);
+                    // Reaplicar solo giroscopios mientras espera el giro
+                    foreach (var g in blocks.OfType<Sandbox.ModAPI.IMyGyro>().Where(g => g.IsWorking))
                     {
-                        foreach (var comp in ai.Recorder.Components)
-                        {
-                            var cType = comp.GetType();
-                            if (!cType.Name.Contains("PathRecorder")) continue;
-                            cType.GetMethod("StopPlay", flags)?.Invoke(comp, null);
-
-                            var listMembers = cType.GetMembers(flags)
-                                .Where(mem => mem.Name.IndexOf("waypoint", StringComparison.OrdinalIgnoreCase) >= 0);
-                            foreach (var mem in listMembers)
-                            {
-                                object val = (mem as PropertyInfo)?.GetValue(comp) ?? (mem as FieldInfo)?.GetValue(comp);
-                                if (val is System.Collections.IList wpList)
-                                {
-                                    var itemType = val.GetType().GetGenericArguments().FirstOrDefault();
-                                    // Crear el waypoint conservando la orientación nivelada de la nave (worldMatrix sin cambio de rotación)
-                                    var goalMatrix = grid.WorldMatrix;
-                                    goalMatrix.Translation = exactFlightGoal;
-
-                                    object wpObj = null;
-                                    if (itemType != null)
-                                    {
-                                        var cMatStr = itemType.GetConstructor(new[] { typeof(MatrixD), typeof(string) });
-                                        wpObj = cMatStr != null
-                                            ? cMatStr.Invoke(new object[] { goalMatrix, "DockExact" })
-                                            : CreateAutopilotWaypointInstance(itemType, exactFlightGoal, "DockExact", new MyWaypointInfo("DockExact", exactFlightGoal));
-                                    }
-
-                                    if (wpObj != null)
-                                    {
-                                        wpList.Clear();
-                                        wpList.Add(wpObj);
-                                    }
-                                    break;
-                                }
-                            }
-
-                            cType.GetMethod("Play", flags)?.Invoke(comp, null);
-                            break;
-                        }
+                        g.GyroOverride = true;
+                        g.Pitch = (float)MathHelper.Clamp(Vector3D.Dot(targetRot, g.WorldMatrix.Left),    -1.2, 1.2);
+                        g.Yaw   = (float)MathHelper.Clamp(Vector3D.Dot(targetRot, g.WorldMatrix.Down),    -1.2, 1.2);
+                        g.Roll  = (float)MathHelper.Clamp(Vector3D.Dot(targetRot, g.WorldMatrix.Forward), -1.2, 1.2);
                     }
+                    return;
+                }
 
-                    Dbg("[NativeAI] DOCK fase final nativa: CollisionAvoidance=OFF, AlignToPGravity=OFF, matriz nivelada cargada");
+                Vector3D goalPos = (_activeNativeFlight.ServoStage == 1)
+                    ? destFace + (destFwd * 3.5)
+                    : destFace;
+
+                Vector3D toGoal = goalPos - myFace;
+                double distToGoal = toGoal.Length();
+                double maxSpd = (_activeNativeFlight.ServoStage == 1) ? 2.0 : 1.0;
+                Vector3D desiredVel = distToGoal > 0.01
+                    ? (toGoal / distToGoal) * MathHelper.Clamp(distToGoal * 0.9, 0.25, maxSpd)
+                    : Vector3D.Zero;
+
+                if (DateTime.UtcNow.Millisecond < 20)
+                {
+                    double vertErr = Vector3D.Dot(myFace - destFace, planetUp);
+                    Dbg($"[Servo60Hz] Stage={_activeNativeFlight.ServoStage} axial={axialDist:0.00}m lat={lateralErr:0.00}m vertErr={vertErr:0.00}m");
+                }
+                ApplyServoThrust60Hz(grid, ctrl, blocks, desiredVel, grav, ref _activeNativeFlight.IntegralVelError);
+                return;
+            }
+
+            // --- E. POSICIONAMIENTO ESTACIONARIO DE SOLDADURA / MOLIENDA (WORK_HOVER) ---
+            if (mode == "WORK_HOVER")
+            {
+                ApplyHorizonLeveling60Hz(grid, ctrl, blocks, grav);
+                Vector3D toWork = _activeNativeFlight.FinalTargetPos - ctrl.GetPosition();
+                double dWork = toWork.Length();
+                Vector3D desiredVel = dWork > 0.15
+                    ? (toWork / dWork) * MathHelper.Clamp(dWork * 0.8, 0.3, 4.0)
+                    : Vector3D.Zero;
+
+                ApplyServoThrust60Hz(grid, ctrl, blocks, desiredVel, grav, ref _activeNativeFlight.IntegralVelError);
+
+                // Encender o apagar soldadores / amoladoras directamente según distancia real
+                bool inRange = dWork <= 4.5;
+                if (_activeNativeFlight.IsWeldWork)
+                {
+                    foreach (var w in blocks.OfType<Sandbox.ModAPI.IMyShipWelder>().Where(w => w.IsFunctional))
+                        w.Enabled = inRange;
+                }
+                else
+                {
+                    foreach (var g in blocks.OfType<Sandbox.ModAPI.IMyShipGrinder>().Where(g => g.IsFunctional))
+                        g.Enabled = inRange;
                 }
                 return;
             }
-            else
+
+            // --- F. MONITOR DE MACRO-NAVEGACIÓN (NAVIGATE) ---
+            if ((DateTime.UtcNow - _activeNativeFlight.StartedUtc).TotalSeconds < 1.2)
+                return;
+
+            var ai = new NativeAiCluster(blocks);
+            if (ai.Flight == null || ai.Recorder == null)
             {
-                // En NAVIGATE / MOVE_REL: modular velocidad según cercanía al suelo o estructuras
-                if (minClearance < 15.0)
-                {
-                    ai.Flight.PrecisionMode = true;
-                    ai.Flight.SpeedLimit = (float)MathHelper.Clamp(minClearance * 0.6, 3.0, 10.0);
-                }
-                else if (minClearance < 50.0)
-                {
-                    ai.Flight.SpeedLimit = (float)MathHelper.Clamp(minClearance * 0.8, 10.0, 45.0);
-                }
+                _activeNativeFlight = null;
+                return;
             }
 
-            // Comprobar si AI Recorder ya terminó su secuencia de waypoints
+            var shipPosNow = grid.WorldMatrix.Translation;
+            double minClearance = 999.0;
+            var planetNow = MyGamePruningStructure.GetClosestPlanet(shipPosNow);
+            if (planetNow != null)
+            {
+                var surfPt = planetNow.GetClosestSurfacePointGlobal(ref shipPosNow);
+                minClearance = Math.Min(minClearance, Vector3D.Distance(shipPosNow, surfPt));
+            }
+
+            var sphere = new BoundingSphereD(shipPosNow, 60.0);
+            var nearbyEnts = new List<VRage.Game.Entity.MyEntity>();
+            MyGamePruningStructure.GetAllTopMostEntitiesInSphere(ref sphere, nearbyEnts);
+            foreach (var ent in nearbyEnts)
+            {
+                if (!(ent is MyCubeGrid otherGrid) || otherGrid == grid) continue;
+                if (MyCubeGridGroups.Static?.Mechanical?.GetGroup(grid)?.Nodes.Any(n => n.NodeData == otherGrid) == true)
+                    continue;
+                minClearance = Math.Min(minClearance, otherGrid.PositionComp.WorldAABB.Distance(shipPosNow));
+            }
+
+            if (minClearance < 15.0)
+            {
+                ai.Flight.PrecisionMode = true;
+                ai.Flight.SpeedLimit = (float)MathHelper.Clamp(minClearance * 0.6, 3.0, 10.0);
+            }
+            else if (minClearance < 50.0)
+            {
+                ai.Flight.SpeedLimit = (float)MathHelper.Clamp(minClearance * 0.8, 10.0, 45.0);
+            }
+
+            var flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
             bool isPlaying = false;
             if (ai.Recorder.Components != null)
             {
@@ -492,25 +792,28 @@ namespace ClientPlugin
             }
 
             double distToEnd = Vector3D.Distance(grid.WorldMatrix.Translation, _activeNativeFlight.FinalTargetPos);
-            double tol = _activeNativeFlight.Mode == "MOVE_REL" ? 3.5 : (_activeNativeFlight.Mode == "DOCK" ? 1.5 : 45.0);
-
-            if (!isPlaying || distToEnd <= tol)
+            if (!isPlaying || distToEnd <= 45.0)
             {
                 string doneLabel = _activeNativeFlight.Label;
-                string mode = _activeNativeFlight.Mode;
                 bool hasMoreSteps = _mission != null && _mission.PendingStepJsons.Count > 0;
                 _activeNativeFlight = null;
                 StopNativeAi(grid);
 
-                // Solo nivelar con el PB si ya no quedan maniobras encadenadas detrás
-                if (!hasMoreSteps)
-                    SendBatchToPb(new List<string> { "LEVEL" }, grid.DisplayName);
+                // Si no hay más pasos detrás, hacer nivelado suave de 1.5s a 60Hz antes de avisar
+                if (!hasMoreSteps && StartPrecisionManeuver(grid, "LEVEL", Vector3D.Zero, $"Destino '{doneLabel}' alcanzado.", out _))
+                    return;
 
-                string msg = mode == "MOVE_REL"
-                    ? "Desplazamiento completado."
-                    : (mode == "DOCK" ? $"Aproximación a '{doneLabel}' finalizada." : $"Destino '{doneLabel}' alcanzado.");
-                OnNativeFlightCompleted(grid, msg);
+                OnNativeFlightCompleted(grid, $"Destino '{doneLabel}' alcanzado.");
             }
+        }
+
+        private static Vector3D GetConnectorTipPosition(Sandbox.ModAPI.IMyShipConnector conn)
+        {
+            // WorldAABB.Center da el centro geométrico real del anillo amarillo (corrigiendo pivotes descentrados)
+            var localBox = conn.PositionComp.LocalAABB;
+            double halfLength = (localBox.Max.Z - localBox.Min.Z) * 0.5;
+            return conn.PositionComp.WorldAABB.Center + (conn.WorldMatrix.Forward * halfLength);
+
         }
 
         private static object CreateAutopilotWaypointInstance(Type wpType, Vector3D pos, string name, MyWaypointInfo wpInfo)
@@ -553,6 +856,7 @@ namespace ClientPlugin
             }
 
             _activeNativeFlight = null;
+            ReleaseManualFlightOverrides(blocks, true);
             ConfigureAiClusterExclusivity(blocks, AiRoleMode.Escort);
 
             ai.Flight.Enabled = true;
@@ -599,6 +903,7 @@ namespace ClientPlugin
             }
 
             _activeNativeFlight = null;
+            ReleaseManualFlightOverrides(blocks, true);
             ConfigureAiClusterExclusivity(blocks, offensiveAttack ? AiRoleMode.CombatAttack : AiRoleMode.CombatDefend);
 
             ai.Flight.Enabled = true;
@@ -633,6 +938,10 @@ namespace ClientPlugin
             if (grid == null) return;
             var blocks = GetConstructBlocks(grid).ToList();
             ConfigureAiClusterExclusivity(blocks, AiRoleMode.Idle);
+            ReleaseManualFlightOverrides(blocks, true);
+
+            foreach (var w in blocks.OfType<Sandbox.ModAPI.IMyShipWelder>()) w.Enabled = false;
+            foreach (var g in blocks.OfType<Sandbox.ModAPI.IMyShipGrinder>()) g.Enabled = false;
         }
     }
 }

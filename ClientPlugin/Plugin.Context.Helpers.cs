@@ -13,12 +13,6 @@ namespace ClientPlugin
 {
     public partial class Plugin
     {
-        // ============================================================
-        // Helpers de contexto (los que faltaban)
-        // ============================================================
-
-        // Devuelve todos los bloques de la grilla mecánica (incluye subgrids unidos por rotores/pistones,
-        // excluye grillas acopladas por conector).
         private static IEnumerable<MyCubeBlock> GetConstructBlocks(MyCubeGrid grid)
         {
             if (grid == null) yield break;
@@ -49,7 +43,6 @@ namespace ClientPlugin
             }
         }
 
-        // Devuelve los grupos de bloques de la grilla (o de su constructo mecánico)
         private List<IMyBlockGroup> GetGridGroups(MyCubeGrid grid)
         {
             var result = new List<IMyBlockGroup>();
@@ -80,27 +73,33 @@ namespace ClientPlugin
             return result;
         }
 
-        // Devuelve true si las dos grillas están unidas por un conector (no por rotor/pistón)
+        // Comprueba ambos lados: el conector puede estar en a o en b
         private static bool IsDockedViaConnector(MyCubeGrid a, MyCubeGrid b)
         {
             if (a == null || b == null || a == b) return false;
             try
             {
-                foreach (var block in a.GetFatBlocks<MyCubeBlock>())
-                {
-                    if (block is IMyShipConnector conn && conn.Status == MyShipConnectorStatus.Connected)
-                    {
-                        var other = conn.OtherConnector?.CubeGrid;
-                        if (other != null && other.EntityId == b.EntityId)
-                            return true;
-                    }
-                }
+                if (HasConnectorTo(a, b)) return true;
+                if (HasConnectorTo(b, a)) return true;
             }
             catch { }
             return false;
         }
 
-        // Quita acentos (para normalizar búsquedas / comparaciones)
+        private static bool HasConnectorTo(MyCubeGrid from, MyCubeGrid to)
+        {
+            foreach (var block in from.GetFatBlocks<MyCubeBlock>())
+            {
+                if (block is IMyShipConnector conn && conn.Status == MyShipConnectorStatus.Connected)
+                {
+                    var other = conn.OtherConnector?.CubeGrid;
+                    if (other != null && other.EntityId == to.EntityId)
+                        return true;
+                }
+            }
+            return false;
+        }
+
         private static string RemoveAccents(string s)
         {
             if (string.IsNullOrEmpty(s)) return s ?? "";
@@ -115,7 +114,7 @@ namespace ClientPlugin
             return sb.ToString().Normalize(System.Text.NormalizationForm.FormC);
         }
 
-        // Extrae términos de búsqueda de una orden del jugador
+        // Usa StopWords unificado de Plugin.Prompt.cs
         private HashSet<string> ExtractSearchTerms(string order)
         {
             var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -125,54 +124,42 @@ namespace ClientPlugin
             var tokens = lower.Split(new[] { ' ', ',', '.', '?', '¿', '!', '¡', ':', ';', '"', '\'', '\n', '\t' },
                 StringSplitOptions.RemoveEmptyEntries);
 
-            var stopWords = new HashSet<string>
-            {
-                "cuanto", "cuanta", "cuantos", "cuantas", "hay", "queda", "quedan",
-                "tenemos", "tiene", "tienen", "que", "cual", "en", "el", "la", "los",
-                "las", "un", "una", "de", "del", "y", "o", "a", "por", "para", "con",
-                "sin", "mi", "mis", "tu", "tus", "su", "sus", "nuestra", "nuestro",
-                "inventario", "contenedor", "cargo", "bodega", "almacen", "nave", "base",
-                "por favor", "favor", "sí", "si", "no", "me", "te", "se", "le", "les",
-                "lo", "al", "ya", "es", "son", "fue", "era", "está", "esta", "estan"
-            };
-
             foreach (var tok in tokens)
             {
                 if (tok.Length < 2) continue;
-                if (stopWords.Contains(tok)) continue;
+                if (StopWords.Contains(tok)) continue;
                 result.Add(tok);
             }
             return result;
         }
 
-        // ¿Hay algún filtro de tipo (bloque, grupo, tag) en los términos?
         private bool HasTypeFilter(HashSet<string> searchTerms)
         {
             if (searchTerms == null || searchTerms.Count == 0) return false;
 
-            // Palabras clave que indican "hay filtro real" (no una pregunta genérica)
+            // Si algún término es clave de KeywordSynonyms, es un filtro de tipo
+            foreach (var t in searchTerms)
+            {
+                if (KeywordSynonyms.ContainsKey(t)) return true;
+            }
+
+            // También palabras clave de filtro que no están en KeywordSynonyms
             var filterWords = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             {
-                "grupo", "grupos", "luz", "luces", "puerta", "puertas", "porton", "portones",
-                "bateria", "baterias", "reactor", "reactores", "motor", "motores",
-                "propulsor", "propulsores", "tanque", "tanques", "gyro", "giroscopio", "giroscopios",
-                "soldador", "soldadores", "amoladora", "amoladoras", "taladro", "taladros",
-                "conector", "conectores", "piston", "pistones", "rotor", "rotores",
-                "torreta", "torretas", "arma", "armas", "tren", "trenes",
-                "generador", "generadores", "ensamblador", "ensambladores",
-                "refineria", "refinerias", "pantalla", "pantallas", "antena", "antenas",
-                "baliza", "balizas", "temporizador", "temporizadores", "sensor", "sensores",
-                "camara", "camaras", "luces", "lcd", "textpanel", "bateria"
+                "grupo", "grupos", "sensor", "sensores", "camara", "camaras",
+                "textpanel", "bateria", "reactor", "reactores", "generador", "generadores",
+                "refineria", "refinerias", "ensamblador", "ensambladores",
+                "pantalla", "pantallas", "antena", "antenas", "baliza", "balizas",
+                "temporizador", "temporizadores",
             };
 
             return searchTerms.Any(t => filterWords.Contains(t));
         }
 
-        // Score de un bloque para ordenarlo en el contexto (más alto = más relevante)
         private int ScoreBlockForContext(MyCubeBlock b, HashSet<string> searchTerms)
         {
             if (b == null) return 0;
-            int score = 50; // base
+            int score = 50;
 
             var tb = b as IMyTerminalBlock;
             if (tb == null) return score;
@@ -181,30 +168,40 @@ namespace ClientPlugin
             string subtype = "";
             try { subtype = (b.BlockDefinition.Id.SubtypeName ?? "").ToLowerInvariant(); } catch { }
 
-            // Bonus por bloques "interesantes"
-            if (b is IMyShipConnector) score += 30;
-            if (b is IMyLandingGear) score += 30;
-            if (b is IMyCockpit) score += 25;
-            if (b is IMyRemoteControl) score += 25;
-            if (b is IMyProgrammableBlock) score += 20;
+            // Bonus condicional: solo si la orden menciona el tipo
+            bool mentionsConnector = searchTerms != null && searchTerms.Any(t => t.Contains("conector") || t.Contains("connector"));
+            bool mentionsGear = searchTerms != null && searchTerms.Any(t => t.Contains("tren") || t.Contains("landing") || t.Contains("ancla") || t.Contains("pata") || t.Contains("magnet"));
+            bool mentionsCockpit = searchTerms != null && searchTerms.Any(t => t.Contains("cabina") || t.Contains("asiento") || t.Contains("cockpit") || t.Contains("seat"));
+            bool mentionsRemote = searchTerms != null && searchTerms.Any(t => t.Contains("control") || t.Contains("remote") || t.Contains("antena"));
 
-            // Bonus por coincidencia con términos de búsqueda
+            if (b is IMyShipConnector && mentionsConnector) score += 30;
+            if (b is IMyLandingGear && mentionsGear) score += 30;
+            if (b is IMyCockpit && mentionsCockpit) score += 25;
+            if (b is IMyRemoteControl && mentionsRemote) score += 25;
+            if (b is IMyProgrammableBlock) score += 10;
+
+            // Expandir searchTerms con sinónimos para puntuar
             if (searchTerms != null)
             {
+                var expandedTerms = new HashSet<string>(searchTerms, StringComparer.OrdinalIgnoreCase);
                 foreach (var term in searchTerms)
+                {
+                    if (KeywordSynonyms.TryGetValue(term, out var syns))
+                        foreach (var syn in syns) expandedTerms.Add(syn);
+                }
+
+                foreach (var term in expandedTerms)
                 {
                     if (name.Contains(term)) score += 40;
                     if (subtype.Contains(term)) score += 20;
                 }
             }
 
-            // Bonus si está dañado o incompleto
             if (b.SlimBlock != null && !b.SlimBlock.IsFullIntegrity) score += 15;
 
             return score;
         }
 
-        // ¿El bloque coincide con algún filtro de búsqueda?
         private bool BlockMatchesTypeFilter(MyCubeBlock b, HashSet<string> searchTerms)
         {
             if (b == null || searchTerms == null || searchTerms.Count == 0) return true;
@@ -221,7 +218,6 @@ namespace ClientPlugin
                 if (name.Contains(term) || subtype.Contains(term)) return true;
             }
 
-            // Comprobar sinónimos
             foreach (var kv in KeywordSynonyms)
             {
                 if (name.Contains(kv.Key) || subtype.Contains(kv.Key))
@@ -237,7 +233,6 @@ namespace ClientPlugin
             return false;
         }
 
-        // Resumen compacto de la grilla (Bat, Pow, H2, O2, Dmg, Mass, Spd, Grav, Lift, Alt, AutoMode)
         private string BuildGridSummary(List<MyCubeBlock> allBlocks)
         {
             if (allBlocks == null || allBlocks.Count == 0)
@@ -286,7 +281,6 @@ namespace ClientPlugin
                 }
             }
 
-            // Posición / gravedad / altitud / masa
             var firstBlock = allBlocks[0];
             var pos = firstBlock.CubeGrid?.WorldMatrix.Translation ?? VRageMath.Vector3D.Zero;
             var grav = Sandbox.Game.GameSystems.MyGravityProviderSystem.CalculateNaturalGravityInPoint(pos);
@@ -302,7 +296,6 @@ namespace ClientPlugin
                     controller.TryGetPlanetElevation(MyPlanetElevation.Surface, out alt);
             }
 
-            // Velocidad
             double spd = 0;
             var shipCtrl = allBlocks.OfType<IMyShipController>().FirstOrDefault();
             if (shipCtrl != null)
@@ -319,11 +312,44 @@ namespace ClientPlugin
             if (o2Cap > 0) parts.Add($"O2:{(o2Cur / o2Cap * 100.0):0}%");
             parts.Add($"Dmg:{damaged}");
             parts.Add($"Mass:{massT:0}t");
+            // Tamaño de la nave (bounding box en metros)
+            try
+            {
+                var aabb = firstBlock.CubeGrid?.PositionComp.WorldAABB;
+                if (aabb.HasValue)
+                {
+                    var size = aabb.Value.Size;
+                    parts.Add($"Size:{size.X:0}x{size.Y:0}x{size.Z:0}m");
+                }
+            }
+            catch { }
+            // Distancia mínima a obstáculos cercanos (otros grids no acoplados)
+            try
+            {
+                var pos2 = firstBlock.CubeGrid?.WorldMatrix.Translation ?? VRageMath.Vector3D.Zero;
+                var sphere = new VRageMath.BoundingSphereD(pos2, 200.0);
+                var nearby = new List<VRage.Game.Entity.MyEntity>();
+                MyGamePruningStructure.GetAllTopMostEntitiesInSphere(ref sphere, nearby);
+                double minClearance = 999.0;
+                foreach (var ent in nearby)
+                {
+                    if (!(ent is MyCubeGrid other)) continue;
+                    if (other == firstBlock.CubeGrid) continue;
+                    if (MyCubeGridGroups.Static?.Mechanical?.GetGroup(firstBlock.CubeGrid)?.Nodes.Any(n => n.NodeData == other) == true)
+                        continue;
+                    if (IsDockedViaConnector(firstBlock.CubeGrid, other)) continue;
+                    double d = other.PositionComp.WorldAABB.Distance(pos2);
+                    if (d < minClearance) minClearance = d;
+                }
+                if (minClearance < 200.0)
+                    parts.Add($"Clearance:{minClearance:0}m");
+            }
+            catch { }
             parts.Add($"Spd:{spd:0}m/s");
             parts.Add($"Grav:{(gravMag > 0.01 ? (gravMag / 9.81).ToString("0.0") + "G" : "0G")}");
             if (gravMag > 0.01)
             {
-                double liftMaxT = gravMag > 0.01 ? (thrustUpN / gravMag) / 1000.0 : 0;
+                double liftMaxT = (thrustUpN / gravMag) / 1000.0;
                 parts.Add($"Lift:{massT:0}/{liftMaxT:0}t");
                 parts.Add($"Alt:{alt:0}m");
             }
@@ -332,7 +358,6 @@ namespace ClientPlugin
             return $"GridSummary [{string.Join("|", parts)}]";
         }
 
-        // Contexto de waypoints de navegación (GPS / balizas / antenas / grillas)
         private string BuildNavigationContext(MyCubeGrid grid, string order)
         {
             if (grid == null) return "";
@@ -353,7 +378,6 @@ namespace ClientPlugin
             catch { return ""; }
         }
 
-        // Contexto de objetivos de soldadura (bloques incompletos o proyectados)
         private string BuildWeldTargetsContext(MyCubeGrid grid, string order)
         {
             if (grid == null || _weldTargetMap == null) return "";
@@ -402,21 +426,66 @@ namespace ClientPlugin
 
                 if (_weldTargetMap.Count == 0) return "";
                 var sb = new StringBuilder();
-                sb.AppendLine("Weldable Targets (use code W1, W2... for a specific block, or Grid name for the whole structure):");
+                sb.AppendLine("## WELD (choose a W1, W2... based on Needs vs ShipHas and Accessible)");
+                sb.AppendLine("Each entry: Code [Label|Integrity%] on Grid (dist) -> Needs: components | ShipHas: yes/no | Accessible: yes/no");
                 foreach (var kv in _weldTargetMap)
                 {
                     var wt = kv.Value;
                     string needs = wt.Missing != null && wt.Missing.Count > 0
                         ? string.Join(", ", wt.Missing.Select(m => $"{m.Key}:{m.Value}"))
                         : "none";
-                    sb.AppendLine($"- {wt.Code} [{wt.BlockLabel}|{wt.Integrity * 100f:0}%] on Grid \"{wt.GridName}\" ({wt.Distance:0}m) -> Needs: {needs}");
+                    string shipHas = "yes";
+                    if (wt.Missing != null && wt.Missing.Count > 0)
+                    {
+                        foreach (var m in wt.Missing)
+                        {
+                            double have = 0;
+                            foreach (var b in GetConstructBlocks(grid))
+                            {
+                                if (!b.HasInventory) continue;
+                                for (int ii = 0; ii < b.InventoryCount; ii++)
+                                {
+                                    var inv = b.GetInventory(ii);
+                                    if (inv == null) continue;
+                                    for (int jj = 0; jj < inv.ItemCount; jj++)
+                                    {
+                                        var it = inv.GetItemAt(jj);
+                                        if (it == null) continue;
+                                        if (it.Value.Type.SubtypeId.Equals(m.Key, StringComparison.OrdinalIgnoreCase))
+                                            have += (double)it.Value.Amount;
+                                    }
+                                }
+                            }
+                            if (have < m.Value) { shipHas = $"no ({m.Key}: have {have:0}, need {m.Value})"; break; }
+                        }
+                    }
+                    bool accessible = false;
+                    try
+                    {
+                        var blockPos = wt.GridPos ?? default;
+                        var grid2 = MyEntities.GetEntityById(wt.GridId) as MyCubeGrid;
+                        if (grid2 != null)
+                        {
+                            var dirs = new[]
+                            {
+                                VRageMath.Vector3I.Up, VRageMath.Vector3I.Down, VRageMath.Vector3I.Left,
+                                VRageMath.Vector3I.Right, VRageMath.Vector3I.Forward, VRageMath.Vector3I.Backward
+                            };
+                            foreach (var d in dirs)
+                            {
+                                var neighbor = grid2.GetCubeBlock(blockPos + d);
+                                if (neighbor == null) { accessible = true; break; }
+                            }
+                        }
+                    }
+                    catch { }
+                    sb.AppendLine($"- {wt.Code} [{wt.BlockLabel}|{wt.Integrity * 100f:0}%] on Grid \"{wt.GridName}\" ({wt.Distance:0}m) -> Needs: {needs} | ShipHas: {shipHas} | Accessible: {accessible}");
                 }
                 return sb.ToString();
             }
             catch { return ""; }
         }
 
-        // Contexto de conectores acoplables cercanos
         private string BuildDockableConnectorsContext(MyCubeGrid grid, string order)
         {
             if (grid == null) return "";
@@ -459,7 +528,6 @@ namespace ClientPlugin
             catch { return ""; }
         }
 
-        // Inspección de schema + valores de un bloque (para el LLM)
         private string InspectBlockSchemaAndValues(MyCubeGrid grid, string blockQuery)
         {
             if (grid == null || string.IsNullOrWhiteSpace(blockQuery))
@@ -513,7 +581,6 @@ namespace ClientPlugin
             return sb.ToString();
         }
 
-        // Inventario de un bloque (lista de items con cantidad)
         private string InspectBlockInventory(MyCubeGrid grid, string blockName)
         {
             if (grid == null || string.IsNullOrWhiteSpace(blockName))
@@ -550,7 +617,6 @@ namespace ClientPlugin
             return sb2.ToString();
         }
 
-        // Telemetría táctica (para el narrator / CHAT)
         private string BuildTacticalTelemetry(MyCubeGrid grid)
         {
             if (grid == null) return "";

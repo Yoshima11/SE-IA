@@ -49,13 +49,12 @@ namespace ClientPlugin
             public VRageMath.Vector3I? GridPos;
         }
 
-private readonly Dictionary<string, WeldTargetInfo> _weldTargetMap = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, WeldTargetInfo> _weldTargetMap = new(StringComparer.OrdinalIgnoreCase);
         private ActiveMission _mission;
 
-        // ============ GRIND_STEP / WELD_STEP: proximidad y helpers ============
         private const double GrindProximityMeters = 100.0;
         private const double WeldProximityMeters  = 100.0;
-        private const double ApproachOffsetMeters = 0.0;
+        private const double ApproachOffsetMeters = 12.0; // fuera de la superficie de la estructura
         private const int    ApproachTimeoutSec   = 60;
 
         private void StartMission(string goal, MyCubeGrid grid)
@@ -72,6 +71,14 @@ private readonly Dictionary<string, WeldTargetInfo> _weldTargetMap = new(StringC
 
         private void AbortMission(string reason = null)
         {
+            // Detener IA nativa si estaba activa
+            if (_activeNativeFlight != null)
+            {
+                var grid = MyEntities.GetEntityById(_activeNativeFlight.GridId) as MyCubeGrid;
+                if (grid != null) StopNativeAi(grid);
+                _activeNativeFlight = null;
+            }
+
             _mission = null;
             _activeSequences.Clear();
             _currentAutoMode = "NONE";
@@ -121,7 +128,7 @@ private readonly Dictionary<string, WeldTargetInfo> _weldTargetMap = new(StringC
                 catch (Exception ex)
                 {
                     Dbg("ERROR agent task: " + ex);
-                    _mission = null;
+                    AbortMission("Error de inferencia. Misión abortada.");
                 }
                 finally
                 {
@@ -134,18 +141,17 @@ private readonly Dictionary<string, WeldTargetInfo> _weldTargetMap = new(StringC
         {
             if (_mission == null || _inferenceBusy || _mission.WaitingForPb) return;
 
-            // Si estamos en medio de un paso continuo de soldadura (WELD_STEP), supervisarlo
             if (_mission.WaitingForWeld)
             {
                 var now = DateTime.UtcNow;
                 if (now < _mission.NextWorkCheckUtc) return;
-                _mission.NextWorkCheckUtc = now.AddMilliseconds(450);
+                _mission.NextWorkCheckUtc = now.AddMilliseconds(350);
 
                 var (_, droneGrid) = FindTarget(_mission.TargetGridName, silent: true);
                 var targetGrid = MyEntities.GetEntityById(_mission.WeldTargetGridId) as MyCubeGrid;
                 if (droneGrid == null || targetGrid == null)
                 {
-                    SendBatchToPb(new List<string> { "STOP" }, _mission.TargetGridName);
+                    if (droneGrid != null) StopNativeAi(droneGrid);
                     AbortMission("SeAI: Estructura o nave no disponible. Operación detenida.");
                     return;
                 }
@@ -161,12 +167,11 @@ private readonly Dictionary<string, WeldTargetInfo> _weldTargetMap = new(StringC
                     _mission.WeldSingleBlockPos = null;
                     _mission.WeldTargetCode = "";
                     _currentAutoMode = "NONE";
-                    SendBatchToPb(new List<string> { "STOP" }, droneGrid.DisplayName);
+                    StopNativeAi(droneGrid);
                     ScheduleAgentStep(droneGrid, $"WELD_STEP finished: {finishedLabel} is now 100% welded.");
                     return;
                 }
 
-                // Verificar inventario real (usando clave completa MyObjectBuilder_Component/<Subtype>)
                 var droneInv = GetInventoryAggregate(droneGrid);
                 var shortage = new List<string>();
                 foreach (var kv in missingDict)
@@ -181,7 +186,7 @@ private readonly Dictionary<string, WeldTargetInfo> _weldTargetMap = new(StringC
                     _mission.WaitingForWeld = false;
                     _mission.WaitingForApproach = false;
                     _currentAutoMode = "NONE";
-                    SendBatchToPb(new List<string> { "STOP" }, droneGrid.DisplayName);
+                    StopNativeAi(droneGrid);
                     ScheduleAgentStep(droneGrid,
                         $"WELD_STEP paused due to missing components on ship: {string.Join(", ", shortage)}. " +
                         $"Nearest dockable connector can be used to restock.");
@@ -189,72 +194,55 @@ private readonly Dictionary<string, WeldTargetInfo> _weldTargetMap = new(StringC
                 }
 
                 var (blkPos, approachNormal) = nextBlock.Value;
-                var shipPos = GetShipPos(droneGrid);
-                var planetUp = GetPlanetUp(droneGrid);
-                double horizDist = HorizontalDistance(shipPos, blkPos, planetUp);
+                var workPos = blkPos + approachNormal * 2.8;
+                double dist = VRageMath.Vector3D.Distance(GetShipPos(droneGrid), workPos);
 
-                // Puerta de proximidad: si la nave está lejos, navegar primero
-                if (horizDist > WeldProximityMeters)
+                if (dist > 60.0)
                 {
-                    if (_mission.WaitingForApproach && now < _mission.ApproachDeadlineUtc)
+                    if (_mission.WaitingForApproach && _activeNativeFlight != null)
                         return;
 
-                    var approachPos = blkPos + approachNormal * ApproachOffsetMeters;
-                    var ic = System.Globalization.CultureInfo.InvariantCulture;
-                    SendBatchToPb(new List<string>
-                    {
-                        $"NAVIGATE|weld_approach|" +
-                        $"{approachPos.X.ToString("0.###", ic)}|" +
-                        $"{approachPos.Y.ToString("0.###", ic)}|" +
-                        $"{approachPos.Z.ToString("0.###", ic)}|" +
-                        $"50|5|10"
-                    }, droneGrid.DisplayName);
-
+                    var farApproach = blkPos + approachNormal * 18.0;
+                    SetNativeAiWaypoint(droneGrid, farApproach, "WeldApproach", 35f, true, false, 15f, out _, flightModeTag: "NAVIGATE");
                     _mission.WaitingForApproach = true;
-                    _mission.ApproachDeadlineUtc = now.AddSeconds(ApproachTimeoutSec);
-                    _currentAutoMode = "NAVIGATE_PLANET";
                     return;
+                }
+
+                _mission.WaitingForApproach = false;
+                if (_activeNativeFlight == null || _activeNativeFlight.Mode != "WORK_HOVER" || !_activeNativeFlight.IsWeldWork)
+                {
+                    StartPrecisionManeuver(droneGrid, "WORK_HOVER", workPos, "Soldando", out _, isWeldWork: true);
                 }
                 else
                 {
-                    _mission.WaitingForApproach = false;
+                    _activeNativeFlight.FinalTargetPos = workPos;
                 }
-
-                var ic2 = System.Globalization.CultureInfo.InvariantCulture;
-                _currentAutoMode = "WELD";
-                SendBatchToPb(new List<string>
-                {
-                    $"WELD_POS|{blkPos.X.ToString("0.###", ic2)}|{blkPos.Y.ToString("0.###", ic2)}|{blkPos.Z.ToString("0.###", ic2)}|" +
-                    $"{approachNormal.X.ToString("0.###", ic2)}|{approachNormal.Y.ToString("0.###", ic2)}|{approachNormal.Z.ToString("0.###", ic2)}"
-                }, droneGrid.DisplayName);
             }
 
-            // Iteración bloque a bloque de molienda (GRIND_STEP)
             if (_mission.WaitingForGrind)
             {
                 var now = DateTime.UtcNow;
                 if (now < _mission.NextWorkCheckUtc) return;
-                _mission.NextWorkCheckUtc = now.AddMilliseconds(500);
+                _mission.NextWorkCheckUtc = now.AddMilliseconds(400);
 
                 var (_, droneGrid) = FindTarget(_mission.TargetGridName, silent: true);
                 var targetGrid = MyEntities.GetEntityById(_mission.GrindTargetGridId) as MyCubeGrid;
                 if (droneGrid == null || targetGrid == null)
                 {
-                    SendBatchToPb(new List<string> { "STOP" }, _mission.TargetGridName);
+                    if (droneGrid != null) StopNativeAi(droneGrid);
                     AbortMission("SeAI: Estructura o nave no disponible. Operación detenida.");
                     return;
                 }
 
-                // Cortar si el inventario se llena (>90%) → devolver control al LLM
                 double cargoPct = GetCargoFillPct(droneGrid);
                 if (cargoPct >= 90.0)
                 {
                     _mission.WaitingForGrind = false;
                     _mission.WaitingForApproach = false;
                     _currentAutoMode = "NONE";
-                    SendBatchToPb(new List<string> { "STOP" }, droneGrid.DisplayName);
+                    StopNativeAi(droneGrid);
                     ScheduleAgentStep(droneGrid,
-                        $"GRIND_STEP stopped: cargo at {cargoPct:0}%. Need to unload with MOVE before continuing.");
+                        $"GRIND_STEP stopped: cargo at {cargoPct:0}%. Need to unload with TRANSFER before continuing.");
                     return;
                 }
 
@@ -266,52 +254,35 @@ private readonly Dictionary<string, WeldTargetInfo> _weldTargetMap = new(StringC
                     _mission.GrindSingleBlockPos = null;
                     _mission.GrindTargetCode = "";
                     _currentAutoMode = "NONE";
-                    SendBatchToPb(new List<string> { "STOP" }, droneGrid.DisplayName);
+                    StopNativeAi(droneGrid);
                     ScheduleAgentStep(droneGrid, $"GRIND_STEP finished: '{targetGrid.DisplayName}' fully ground.");
                     return;
                 }
 
                 var (blkPos, approachNormal) = nextBlock.Value;
-                var shipPos = GetShipPos(droneGrid);
-                var planetUp = GetPlanetUp(droneGrid);
-                double horizDist = HorizontalDistance(shipPos, blkPos, planetUp);
+                var workPos = blkPos + approachNormal * 2.5;
+                double dist = VRageMath.Vector3D.Distance(GetShipPos(droneGrid), workPos);
 
-                // Puerta de proximidad: si la nave está lejos, navegar primero
-                if (horizDist > GrindProximityMeters)
+                if (dist > 60.0)
                 {
-                    if (_mission.WaitingForApproach && now < _mission.ApproachDeadlineUtc)
+                    if (_mission.WaitingForApproach && _activeNativeFlight != null)
                         return;
 
-                    var approachPos = blkPos + approachNormal * ApproachOffsetMeters;
-                    var ic = System.Globalization.CultureInfo.InvariantCulture;
-                    SendBatchToPb(new List<string>
-                    {
-                        $"NAVIGATE|grind_approach|" +
-                        $"{approachPos.X.ToString("0.###", ic)}|" +
-                        $"{approachPos.Y.ToString("0.###", ic)}|" +
-                        $"{approachPos.Z.ToString("0.###", ic)}|" +
-                        $"50|5|10"
-                    }, droneGrid.DisplayName);
-
+                    var farApproach = blkPos + approachNormal * 18.0;
+                    SetNativeAiWaypoint(droneGrid, farApproach, "GrindApproach", 35f, true, false, 15f, out _, flightModeTag: "NAVIGATE");
                     _mission.WaitingForApproach = true;
-                    _mission.ApproachDeadlineUtc = now.AddSeconds(ApproachTimeoutSec);
-                    _currentAutoMode = "NAVIGATE_PLANET";
                     return;
+                }
+
+                _mission.WaitingForApproach = false;
+                if (_activeNativeFlight == null || _activeNativeFlight.Mode != "WORK_HOVER" || _activeNativeFlight.IsWeldWork)
+                {
+                    StartPrecisionManeuver(droneGrid, "WORK_HOVER", workPos, "Moliendo", out _, isWeldWork: false);
                 }
                 else
                 {
-                    _mission.WaitingForApproach = false;
+                    _activeNativeFlight.FinalTargetPos = workPos;
                 }
-
-                var ic2 = System.Globalization.CultureInfo.InvariantCulture;
-                _currentAutoMode = "GRIND";
-                SendBatchToPb(new List<string>
-                {
-                    $"GRIND_POS|" +
-                    $"{blkPos.X.ToString("0.###", ic2)}|{blkPos.Y.ToString("0.###", ic2)}|{blkPos.Z.ToString("0.###", ic2)}|" +
-                    $"{approachNormal.X.ToString("0.###", ic2)}|{approachNormal.Y.ToString("0.###", ic2)}|{approachNormal.Z.ToString("0.###", ic2)}|" +
-                    $"block_{_mission.GrindSingleBlockPos}"
-                }, droneGrid.DisplayName);
             }
         }
 
@@ -320,7 +291,6 @@ private readonly Dictionary<string, WeldTargetInfo> _weldTargetMap = new(StringC
             var sb = new StringBuilder();
             sb.AppendLine(BuildBlocksList(grid, goal));
 
-            // Estado de acoplamiento actual
             var connectedConn = GetConstructBlocks(grid).OfType<IMyShipConnector>()
                 .FirstOrDefault(c => c.Status == MyShipConnectorStatus.Connected);
             if (connectedConn != null)
@@ -333,7 +303,6 @@ private readonly Dictionary<string, WeldTargetInfo> _weldTargetMap = new(StringC
                 sb.AppendLine("DockedState: FREE (not docked)");
             }
 
-            // Resumen compacto de componentes en la nave (y en la base si está acoplada)
             var shipInv = GetInventoryAggregate(grid);
             var shipComps = shipInv.Values
                 .Where(x => x.TypeId.Contains("Component"))
@@ -434,8 +403,6 @@ private readonly Dictionary<string, WeldTargetInfo> _weldTargetMap = new(StringC
             return $"WorkInspection '{bestGrid.DisplayName}' (dist={bestDist:0}m): IncompleteReal={incompleteCount}, BuildableProjected={buildableProjCount}, NeededComponents=[{reqList}]";
         }
 
-        // ============ Helpers de proximidad y grind ============
-
         private static VRageMath.Vector3D GetShipPos(MyCubeGrid grid)
         {
             var controller = grid.GetFatBlocks<MyCubeBlock>()
@@ -479,7 +446,6 @@ private readonly Dictionary<string, WeldTargetInfo> _weldTargetMap = new(StringC
             MyCubeGrid targetGrid,
             VRageMath.Vector3I? previousTarget)
         {
-            // Reintentar bloque anterior si sigue existiendo
             if (previousTarget.HasValue)
             {
                 var prev = FindBlockAt(targetGrid, previousTarget.Value);

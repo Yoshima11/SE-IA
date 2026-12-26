@@ -445,11 +445,15 @@ namespace ClientPlugin
                 if (eligibleStacks == 0)
                     return "OK|No tenías materiales sueltos para guardar (herramientas, armas y botellas conservadas)";
 
+                _inventoryCache.Remove(grid.EntityId);
+
                 if (movedStacks > 0)
                     return $"OK|Guardados {movedStacks}/{eligibleStacks} lotes de materiales en los contenedores de la nave";
 
                 if (!anySpaceAvailable)
                     return "ERR|Todos los contenedores de la nave están llenos";
+
+                _inventoryCache.Remove(grid.EntityId);
 
                 double minDist = targets.Min(t => VRageMath.Vector3D.Distance(playerPos, t.block.WorldMatrix.Translation));
                 return $"ERR|No se pudo transferir desde el traje (distancia al contenedor más cercano: {minDist:0} m; acércate a <10 m de un puerto/terminal o siéntate en una cabina)";
@@ -497,6 +501,7 @@ namespace ClientPlugin
                         }
                     }
                 }
+                _inventoryCache.Remove(grid.EntityId);
                 return movedTotal > 0
                     ? $"OK|Transferidos {(double)movedTotal:0.##}x {itemSub} a tu inventario"
                     : $"ERR|No encontré '{itemSub}' en los contenedores de la nave";
@@ -875,13 +880,21 @@ namespace ClientPlugin
                         var yStr = Extract(a, "y");
                         var zStr = Extract(a, "z");
 
-                        var matchedWp = FindBestNavigationWaypoint(grid, destName);
+                        string targetType = Extract(a, "targetType");
+                        if (string.IsNullOrEmpty(targetType) || targetType == "0") targetType = null;
+                        var matchedWp = FindBestNavigationWaypoint(grid, destName, targetType);
                         if (matchedWp != null)
                         {
                             destName = matchedWp.Name;
                             xStr = matchedWp.Coords.X.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
                             yStr = matchedWp.Coords.Y.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
                             zStr = matchedWp.Coords.Z.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
+                        }
+                        else if (act == "NAVIGATE_SIGNAL")
+                        {
+                            AbortChainWithExplanation($"Navegación a señal '{destName}'",
+                                $"No encontré ninguna señal llamada '{destName}'.");
+                            return localFeedback;
                         }
 
                         var speedStr = Extract(a, "speed");
@@ -919,6 +932,14 @@ namespace ClientPlugin
                             float spd = float.TryParse(speedStr, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float sp) ? sp : 100f;
                             float alt = float.TryParse(altStr, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float al) && al > 0 ? al : 250f;
 
+                            // Comprobar que la nave cabe en la ruta (bounding box vs obstáculos)
+                            string fitError = CheckShipFitsRoute(grid, grid.WorldMatrix.Translation, targetPos);
+                            if (!string.IsNullOrEmpty(fitError))
+                            {
+                                AbortChainWithExplanation($"Navegación hacia '{destName}'", fitError);
+                                return localFeedback;
+                            }
+
                             string safeName = destName.Replace("|", " ").Replace(";", " ");
                             if (!SetNativeAiWaypoint(grid, targetPos, safeName, spd, true, false, alt, out string aiErr, flightModeTag: "NAVIGATE"))
                             {
@@ -933,6 +954,19 @@ namespace ClientPlugin
                             AbortChainWithExplanation($"Navegación hacia '{destName}'", $"No encontré coordenadas válidas para '{destName}'.");
                             return localFeedback;
                         }
+                        break;
+                    }
+
+                    case "LEVEL":
+                    {
+                        queuedBlockingMotion = true;
+                        if (!StartPrecisionManeuver(grid, "LEVEL", VRageMath.Vector3D.Zero, "Nave nivelada con el horizonte.", out string aiErr))
+                        {
+                            AbortChainWithExplanation("Nivelado", aiErr);
+                            return localFeedback;
+                        }
+                        _currentAutoMode = "LEVEL";
+                        localFeedback.Add("OK|Nivelando nave con el horizonte");
                         break;
                     }
 
@@ -965,15 +999,14 @@ namespace ClientPlugin
                             _          => ctrl.WorldMatrix.Forward
                         };
                         var relTarget = ctrl.GetPosition() + dir * meters;
-                        float spd = meters >= 50.0 ? 20f : 10f;
 
-                        if (!SetNativeAiWaypoint(grid, relTarget, "MoveRel", spd, true, true, 5f, out string aiErr, flightModeTag: "MOVE_REL"))
+                        if (!StartPrecisionManeuver(grid, "MOVE_REL", relTarget, $"{meters:0.#} m ({axis})", out string aiErr))
                         {
                             AbortChainWithExplanation($"Desplazamiento {meters:0}m ({axis})", aiErr);
                             return localFeedback;
                         }
                         _currentAutoMode = "MOVE_REL";
-                        localFeedback.Add($"OK|Desplazando {meters:0.#} m ({axis}) mediante AI Flight");
+                        localFeedback.Add($"OK|Desplazando {meters:0.#} m ({axis})");
                         break;
                     }
 
@@ -993,39 +1026,59 @@ namespace ClientPlugin
                         }
 
                         var (cName, tGridId, pos, fwd, up) = connInfo.Value;
-                        var myConn = GetConstructBlocks(grid).OfType<IMyShipConnector>().FirstOrDefault(c => c.IsFunctional);
-                        var flightBlk = GetConstructBlocks(grid).OfType<Sandbox.ModAPI.IMyFlightMovementBlock>().FirstOrDefault(b => b.IsFunctional);
-
-                        var connToFlightOffset = (myConn != null && flightBlk != null)
-                            ? (flightBlk.WorldMatrix.Translation - myConn.WorldMatrix.Translation)
-                            : VRageMath.Vector3D.Zero;
-
-                        var approachPos = pos + (fwd * 14.0);
-                        var finalDockPos = pos + (fwd * 0.35);
                         string safeName = cName.Replace("|", " ").Replace(";", " ");
+                        double distToConn = VRageMath.Vector3D.Distance(grid.WorldMatrix.Translation, pos);
 
-                        var dockRoute = new[]
-                        {
-                            new MyWaypointInfo("DockApproach", approachPos),
-                            new MyWaypointInfo(safeName, finalDockPos)
-                        };
+                        var shipSize = grid.PositionComp.WorldAABB.Size;
+                        double shipMaxDim = Math.Max(shipSize.X, Math.Max(shipSize.Y, shipSize.Z));
+                        double preDockStandoff = Math.Max(15.0, shipMaxDim * 1.2 + 8.0);
+                        double dockFinalThreshold = Math.Max(55.0, preDockStandoff + 45.0);
 
-                        if (!SetNativeAiWaypoint(grid, approachPos, safeName, 12f, true, true, 0f, out string aiErr, customWaypoints: dockRoute, flightModeTag: "DOCK"))
+                        // Fase 1 (> dockFinalThreshold): acercar con IA nativa hasta preDockStandoff
+                        if (distToConn > dockFinalThreshold)
                         {
-                            AbortChainWithExplanation($"Acoplamiento con '{safeName}'", aiErr);
+                            var preDockPos = pos + (fwd * preDockStandoff);
+                            if (!SetNativeAiWaypoint(grid, preDockPos, safeName, 25f, true, false, 0f, out string aiErr, flightModeTag: "NAVIGATE"))
+                            {
+                                AbortChainWithExplanation($"Aproximación a '{safeName}'", aiErr);
+                                return localFeedback;
+                            }
+                            _mission?.PendingStepJsons.Enqueue(a);
+                            _currentAutoMode = "NAVIGATE";
+                            localFeedback.Add($"OK|Aproximando hacia '{safeName}' ({distToConn:0} m)");
+                            break;
+                        }
+
+                        // Fase 2 (<= dockFinalThreshold): servo PID 60 Hz en tiempo real sobre el conector destino
+                        var tGrid = MyEntities.GetEntityById(tGridId) as MyCubeGrid;
+                        long targetConnId = tGrid?.GetFatBlocks<MyCubeBlock>()
+                            .OfType<IMyShipConnector>()
+                            .Where(c => c.IsWorking)
+                            .OrderBy(c => VRageMath.Vector3D.DistanceSquared(c.WorldMatrix.Translation, pos))
+                            .FirstOrDefault()?.EntityId ?? 0;
+
+                        if (!StartPrecisionManeuver(grid, "DOCK_SERVO", pos, safeName, out string dockErr, targetGridId: tGridId, targetConnectorId: targetConnId))
+                        {
+                            AbortChainWithExplanation($"Acoplamiento con '{safeName}'", dockErr);
                             return localFeedback;
                         }
                         _currentAutoMode = "DOCK";
-                        localFeedback.Add($"OK|Iniciando acoplamiento IA con '{safeName}'");
+                        localFeedback.Add($"OK|Alineando y acoplando con '{safeName}'");
                         break;
                     }
 
                     case "LAND":
+                    {
                         queuedBlockingMotion = true;
-                        StopNativeAi(grid);
+                        if (!StartPrecisionManeuver(grid, "LAND", VRageMath.Vector3D.Zero, "Aterrizaje", out string landErr))
+                        {
+                            AbortChainWithExplanation("Aterrizaje", landErr);
+                            return localFeedback;
+                        }
                         _currentAutoMode = "LAND";
-                        AddUniqueCommand("LAND");
+                        localFeedback.Add("OK|Iniciando descenso de aterrizaje");
                         break;
+                    }
 
                     case "STOP":
                         StopNativeAi(grid);
@@ -1036,6 +1089,46 @@ namespace ClientPlugin
                     case "WELD_STEP":
                     {
                         queuedBlockingMotion = true;
+                        if (_mission == null)
+                            _mission = new ActiveMission
+                            {
+                                Goal = _lastOrderText,
+                                TargetGridName = grid.DisplayName,
+                                TargetGridId = grid.EntityId
+                            };
+                        // Comprobar que la nave puede acercarse al objetivo sin chocar
+                        try
+                        {
+                            var shipAABB3 = grid.PositionComp.WorldAABB;
+                            double shipMaxDim3 = Math.Max(shipAABB3.Size.X, Math.Max(shipAABB3.Size.Y, shipAABB3.Size.Z));
+                            if (shipMaxDim3 > 30.0)
+                            {
+                                // Nave grande: comprobar que hay espacio alrededor del objetivo
+                                var targetGrid3 = FindTarget(Extract(a, "target"), silent: true).grid;
+                                if (targetGrid3 != null)
+                                {
+                                    var sphere3 = new VRageMath.BoundingSphereD(targetGrid3.WorldMatrix.Translation, shipMaxDim3);
+                                    var nearby3 = new List<VRage.Game.Entity.MyEntity>();
+                                    MyGamePruningStructure.GetAllTopMostEntitiesInSphere(ref sphere3, nearby3);
+                                    foreach (var ent in nearby3)
+                                    {
+                                        if (!(ent is MyCubeGrid other)) continue;
+                                        if (other == grid) continue;
+                                        if (other == targetGrid3) continue;
+                                        if (MyCubeGridGroups.Static?.Mechanical?.GetGroup(grid)?.Nodes.Any(n => n.NodeData == other) == true)
+                                            continue;
+                                        if (IsDockedViaConnector(grid, other)) continue;
+                                        double dBox = other.PositionComp.WorldAABB.Distance(targetGrid3.WorldMatrix.Translation);
+                                        if (dBox < shipMaxDim3 * 0.5)
+                                        {
+                                            AbortChainWithExplanation("Soldadura", $"La nave (tamaño {shipMaxDim3:0}m) no puede acercarse a '{targetGrid3.DisplayName}': obstáculo '{other.DisplayName}' a {dBox:0}m.");
+                                            return localFeedback;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        catch { }
                         var targetName = Extract(a, "target");
                         if (string.IsNullOrEmpty(targetName) || targetName == "0")
                             targetName = Extract(a, "name");
@@ -1052,6 +1145,45 @@ namespace ClientPlugin
                     case "GRIND_STEP":
                     {
                         queuedBlockingMotion = true;
+                        if (_mission == null)
+                            _mission = new ActiveMission
+                            {
+                                Goal = _lastOrderText,
+                                TargetGridName = grid.DisplayName,
+                                TargetGridId = grid.EntityId
+                            };
+                        // Comprobar que la nave puede acercarse al grid sin chocar
+                        try
+                        {
+                            var shipAABB4 = grid.PositionComp.WorldAABB;
+                            double shipMaxDim4 = Math.Max(shipAABB4.Size.X, Math.Max(shipAABB4.Size.Y, shipAABB4.Size.Z));
+                            if (shipMaxDim4 > 30.0)
+                            {
+                                var targetGrid4 = FindTarget(Extract(a, "target"), silent: true).grid;
+                                if (targetGrid4 != null)
+                                {
+                                    var sphere4 = new VRageMath.BoundingSphereD(targetGrid4.WorldMatrix.Translation, shipMaxDim4);
+                                    var nearby4 = new List<VRage.Game.Entity.MyEntity>();
+                                    MyGamePruningStructure.GetAllTopMostEntitiesInSphere(ref sphere4, nearby4);
+                                    foreach (var ent in nearby4)
+                                    {
+                                        if (!(ent is MyCubeGrid other)) continue;
+                                        if (other == grid) continue;
+                                        if (other == targetGrid4) continue;
+                                        if (MyCubeGridGroups.Static?.Mechanical?.GetGroup(grid)?.Nodes.Any(n => n.NodeData == other) == true)
+                                            continue;
+                                        if (IsDockedViaConnector(grid, other)) continue;
+                                        double dBox = other.PositionComp.WorldAABB.Distance(targetGrid4.WorldMatrix.Translation);
+                                        if (dBox < shipMaxDim4 * 0.5)
+                                        {
+                                            AbortChainWithExplanation("Molienda", $"La nave (tamaño {shipMaxDim4:0}m) no puede acercarse a '{targetGrid4.DisplayName}': obstáculo '{other.DisplayName}' a {dBox:0}m.");
+                                            return localFeedback;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        catch { }
                         var targetName = Extract(a, "target");
                         if (string.IsNullOrEmpty(targetName) || targetName == "0")
                             targetName = Extract(a, "name");
@@ -1275,14 +1407,14 @@ namespace ClientPlugin
             {
                 var (pb, grid) = FindTarget(targetGrid);
                 bool inMission = _mission != null && grid != null && _mission.TargetGridId == grid.EntityId;
-                if (pb == null || grid == null || (!inMission && !IsInSuitRange(grid))) return false;
+                if (pb == null || grid == null || (!inMission && !IsInSuitRange(grid, pb))) return false;
 
                 if (commands.Count > MaxBatchSize)
                     commands = commands.Take(MaxBatchSize).ToList();
 
                 var batched = string.Join(";", commands);
                 pb.CustomData = batched;
-                (pb as Sandbox.ModAPI.IMyProgrammableBlock)?.TryRun("");
+                (pb as Sandbox.ModAPI.Ingame.IMyProgrammableBlock)?.TryRun("");
                 _lastPb = pb;
                 _lastSentPayload = batched;
                 _lastSentGrid = grid.DisplayName;
@@ -1295,6 +1427,7 @@ namespace ClientPlugin
         private void AbortChainWithExplanation(string failedStepDesc, string errorDetail)
         {
             var cancelled = new List<string>();
+            long gridId = _mission?.TargetGridId ?? 0;
             if (_mission != null)
             {
                 while (_mission.PendingStepJsons.Count > 0)
@@ -1308,6 +1441,9 @@ namespace ClientPlugin
             string orderSnapshot = _lastOrderText;
             string shipSnapshot = _lastShipSummary;
             AbortMission();
+
+            if (gridId != 0 && MyEntities.GetEntityById(gridId) is MyCubeGrid abortGrid)
+                StartPrecisionManeuver(abortGrid, "LEVEL", VRageMath.Vector3D.Zero, "", out _);
 
             string cancelNote = cancelled.Count > 0
                 ? $" | Pasos posteriores cancelados: {string.Join(" -> ", cancelled)}"
@@ -1855,6 +1991,9 @@ namespace ClientPlugin
             var myConns = myBlocks.OfType<IMyShipConnector>().Where(c => c.IsFunctional).ToList();
             if (myConns.Count == 0) return null;
 
+            if (!string.IsNullOrEmpty(q) && myConns.Any(c => NormalizeForMatch(c.CustomName ?? "").Contains(q)))
+                q = "";
+
             var myCockpit = myBlocks.OfType<IMyShipController>().FirstOrDefault(c => c.CanControlShip)
                             ?? myBlocks.OfType<IMyShipController>().FirstOrDefault();
 
@@ -2012,10 +2151,113 @@ namespace ClientPlugin
             return (maxUpThrustN * 0.85) / gravMag;
         }
 
-        private static NavWaypoint FindBestNavigationWaypoint(MyCubeGrid grid, string queryName)
+        // Comprueba que la nave (bounding box) cabe en la ruta entre start y end.
+        // Detecta obstáculos (otros grids) y puertas de hangar más estrechas que la nave.
+        // Devuelve null si cabe, o un mensaje de error si no.
+        private static string CheckShipFitsRoute(MyCubeGrid grid, VRageMath.Vector3D start, VRageMath.Vector3D end)
+        {
+            if (grid == null || grid.Physics == null) return null;
+
+            try
+            {
+                var shipAABB = grid.PositionComp.WorldAABB;
+                double shipWidth = shipAABB.Size.X;
+                double shipHeight = shipAABB.Size.Y;
+                double shipDepth = shipAABB.Size.Z;
+                double shipMaxDim = Math.Max(shipWidth, Math.Max(shipHeight, shipDepth));
+
+                if (shipMaxDim < 12.0) return null;
+
+                var grav = Sandbox.Game.GameSystems.MyGravityProviderSystem.CalculateNaturalGravityInPoint(start);
+                bool inPlanetGravity = grav.LengthSquared() > 0.01;
+                // En planeta, BuildSafePlanetPath eleva la ruta por encima del relieve, así que solo validamos espacio libre
+                if (inPlanetGravity) return null;
+
+                double dist = VRageMath.Vector3D.Distance(start, end);
+                int samples = Math.Max(2, Math.Min(50, (int)(dist / 25.0)));
+                for (int i = 1; i < samples; i++)
+                {
+                    double t = (double)i / samples;
+                    VRageMath.Vector3D samplePt = VRageMath.Vector3D.Lerp(start, end, t);
+
+                    // Ignorar zona de salida (60m) y zona de llegada (80m)
+                    if (VRageMath.Vector3D.Distance(start, samplePt) < 60.0) continue;
+                    if (VRageMath.Vector3D.Distance(end, samplePt) < 80.0) continue;
+
+                    var sphere = new VRageMath.BoundingSphereD(samplePt, shipMaxDim * 0.5);
+                    var nearby = new List<VRage.Game.Entity.MyEntity>();
+                    MyGamePruningStructure.GetAllTopMostEntitiesInSphere(ref sphere, nearby);
+                    foreach (var ent in nearby)
+                    {
+                        if (!(ent is MyCubeGrid other)) continue;
+                        if (other == grid) continue;
+                        if (MyCubeGridGroups.Static?.Mechanical?.GetGroup(grid)?.Nodes.Any(n => n.NodeData == other) == true)
+                            continue;
+                        if (IsDockedViaConnector(grid, other)) continue;
+
+                        double dBox = other.PositionComp.WorldAABB.Distance(samplePt);
+                        if (dBox < shipMaxDim * 0.3)
+                        {
+                            var doors = other.GetFatBlocks<MyCubeBlock>().OfType<Sandbox.ModAPI.IMyDoor>().Where(d => d.IsFunctional).ToList();
+                            if (doors.Count > 0)
+                            {
+                                double doorWidth = EstimateDoorOpening(doors);
+                                if (doorWidth > 0 && shipMaxDim > doorWidth)
+                                    return $"La nave ({shipWidth:0}x{shipHeight:0}x{shipDepth:0}m) no cabe por la puerta de '{other.DisplayName}' (ancho ~{doorWidth:0}m).";
+                            }
+                            else
+                            {
+                                return $"La nave (tamaño {shipMaxDim:0}m) encuentra el obstáculo '{other.DisplayName}' en ruta a {dBox:0}m.";
+                            }
+                        }
+                    }
+                }
+                return null;
+            }
+            catch { return null; }
+        }
+
+        // Estima el ancho de la apertura de un conjunto de puertas
+        private static double EstimateDoorOpening(List<Sandbox.ModAPI.IMyDoor> doors)
+        {
+            if (doors == null || doors.Count == 0) return 0;
+            try
+            {
+                // Buscar la distancia máxima entre los centros de las puertas (aproximación)
+                double minX = double.MaxValue, maxX = double.MinValue;
+                double minY = double.MaxValue, maxY = double.MinValue;
+                double minZ = double.MaxValue, maxZ = double.MinValue;
+                foreach (var d in doors)
+                {
+                    var p = d.GetPosition();
+                    if (p.X < minX) minX = p.X;
+                    if (p.X > maxX) maxX = p.X;
+                    if (p.Y < minY) minY = p.Y;
+                    if (p.Y > maxY) maxY = p.Y;
+                    if (p.Z < minZ) minZ = p.Z;
+                    if (p.Z > maxZ) maxZ = p.Z;
+                }
+                double dx = maxX - minX;
+                double dy = maxY - minY;
+                double dz = maxZ - minZ;
+                // El ancho de la apertura es la dimensión más pequeña (la puerta es una "pared" con 2 dimensiones)
+                double[] dims = { dx, dy, dz };
+                Array.Sort(dims);
+                // La más pequeña es el grosor, la mediana es el ancho de la apertura
+                return dims[1];
+            }
+            catch { return 0; }
+        }
+
+        private static NavWaypoint FindBestNavigationWaypoint(MyCubeGrid grid, string queryName, string targetType = null)
         {
             var waypoints = GetActiveNavigationWaypoints(grid);
             if (waypoints.Count == 0 || string.IsNullOrWhiteSpace(queryName)) return null;
+            if (!string.IsNullOrEmpty(targetType))
+            {
+                var filtered = waypoints.Where(w => w.Type != null && w.Type.Equals(targetType, StringComparison.OrdinalIgnoreCase)).ToList();
+                if (filtered.Count > 0) waypoints = filtered;
+            }
 
             string qNorm = NormalizeForMatch(queryName);
             var qTokens = qNorm.Split(new[] { ' ', '-', '_', '(', ')' }, StringSplitOptions.RemoveEmptyEntries)
@@ -2043,12 +2285,21 @@ namespace ClientPlugin
                     (wNorm.Contains("unknown") || wNorm.Contains("desconocida") || wNorm.Contains("signal")))
                     score += 70;
 
+                // Preferir Ally/Neutral sobre Enemy si hay ambigüedad
+                string rel = w.Relation ?? "Unknown";
+                if (rel == "Ally") score += 20;
+                else if (rel == "Neutral") score += 10;
+                else if (rel == "Enemy") score -= 50;
+
                 if (score > bestScore)
                 {
                     bestScore = score;
                     best = w;
                 }
             }
+
+            if (best != null)
+                Dbg($"[NAV] waypoint '{best.Name}' ({best.Type}, relation={best.Relation ?? "Unknown"}, score={bestScore})");
 
             return bestScore >= 40 ? best : null;
         }

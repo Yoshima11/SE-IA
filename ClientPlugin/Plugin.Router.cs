@@ -67,7 +67,6 @@ namespace ClientPlugin
                                 (pb.CustomName ?? "").IndexOf(PbName, StringComparison.OrdinalIgnoreCase) >= 0 &&
                                 seenPbIds.Add(pb.EntityId))
                             {
-                                // Usar siempre la grilla física propia del PB como grilla principal del constructo
                                 var mainGrid = (pb.CubeGrid as MyCubeGrid) ?? grid;
                                 candidates.Add((pb, mainGrid));
                             }
@@ -106,7 +105,6 @@ namespace ClientPlugin
                 return (null, null);
             }
 
-            // 1. Si el personaje está sentado en una cabina o asiento, usar esa malla
             if (controlled != null)
             {
                 var ctrlGroup = MyCubeGridGroups.Static?.Mechanical?.GetGroup(controlled);
@@ -119,7 +117,7 @@ namespace ClientPlugin
                     }
                 }
             }
-            // 2. Si está a pie y no especificó nombre, tomar la rejilla más cercana al personaje
+
             var nearest = candidates
                 .Select(c => (c.pb, c.grid, dist: GetDistanceToPlayer(c.grid, c.pb)))
                 .OrderBy(x => x.dist)
@@ -200,12 +198,13 @@ namespace ClientPlugin
             return d[n, m];
         }
 
-        private bool IsInSuitRange(VRage.Game.ModAPI.Ingame.IMyCubeGrid grid, bool silent = false)
+        // Usa la distancia al PB si está disponible, no al centro de la grilla
+        private bool IsInSuitRange(VRage.Game.ModAPI.Ingame.IMyCubeGrid grid, Sandbox.ModAPI.Ingame.IMyProgrammableBlock pb = null, bool silent = false)
         {
             try
             {
                 var myGrid = grid as MyCubeGrid;
-                double d = GetDistanceToPlayer(myGrid);
+                double d = GetDistanceToPlayer(myGrid, pb);
                 if (d > SuitAntennaRange)
                 {
                     if (!silent)

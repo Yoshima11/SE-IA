@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
@@ -15,11 +16,10 @@ namespace ClientPlugin
         private const int MaxBlocksInFilteredContext = 60;
         private const int MaxBlocksInFullContext = 80;
 
-        // Mapa código -> nombre real, poblado en BuildBlocksList y usado por el Executor
         private readonly HashSet<long> _allowedMechanicalBlockIds = new();
-        private readonly Dictionary<string, string> _blockCodeMap = new(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, long> _blockCodeToId = new(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, long> _blockNameToId = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, string> _blockCodeMap = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, long> _blockCodeToId = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, long> _blockNameToId = new(StringComparer.OrdinalIgnoreCase);
         private string _currentAutoMode = "NONE";
 
         private static readonly string[] KnownTerminalProperties =
@@ -201,11 +201,9 @@ namespace ClientPlugin
                 Dbg($"[context] PB-visible filter: {before} -> {allBlocks.Count} blocks");
             }
 
-            // 1. GridSummary compacto (incluye Alt y AutoMode para que el LLM razone sobre vuelo/navegación)
             var sb = new StringBuilder();
             sb.AppendLine(BuildGridSummary(allBlocks));
 
-            // 2. Grupos
             var groups = GetGridGroups(grid);
             if (groups.Count > 0)
             {
@@ -229,7 +227,6 @@ namespace ClientPlugin
                 }
             }
 
-            // 3. Bloques
             var selected = new List<MyCubeBlock>();
             if (hasTypeFilter)
             {
@@ -274,7 +271,7 @@ namespace ClientPlugin
                     string subtype = "";
                     try { subtype = b.BlockDefinition.Id.SubtypeName ?? ""; } catch { }
                     string name = string.IsNullOrEmpty(tb.CustomName) ? subtype : tb.CustomName;
-                    string code = GetBlockCode(b, idx, subtype);
+                    string code = $"B{idx}";
                     _blockCodeMap[code] = name;
                     _blockCodeToId[code] = b.EntityId;
                     _blockNameToId[name] = b.EntityId;
@@ -298,26 +295,192 @@ namespace ClientPlugin
             if (!string.IsNullOrEmpty(dockContext))
                 sb.Append(dockContext);
 
-            // NEW: señales (GPS / balizas / antenas) visibles para que el LLM pueda NAVIGATE_SIGNAL
             AppendSignalsContext(sb, grid, searchTerms);
-
-            // NEW: grids cercanas con bloques (candidatas a GRIND_STEP)
             AppendGrindTargetsContext(sb, grid, searchTerms);
             AppendTacticalThreatsContext(sb, grid);
+
+            string transferContext = BuildTransferContext(grid);
+            if (!string.IsNullOrEmpty(transferContext))
+                sb.Append(transferContext);
+
+            string produceContext = BuildProduceContext(grid);
+            if (!string.IsNullOrEmpty(produceContext))
+                sb.Append(produceContext);
 
             return sb.ToString();
         }
 
-        // NEW: señales (GPS / balizas / antenas) visibles para que el LLM pueda usar NAVIGATE_SIGNAL
+        private string BuildTransferContext(MyCubeGrid grid)
+        {
+            try
+            {
+                var sb = new StringBuilder();
+                sb.AppendLine("## TRANSFER (choose containers based on Fill% and Items)");
+                sb.AppendLine("Available inventories:");
+
+                var connectedConn = GetConstructBlocks(grid).OfType<IMyShipConnector>()
+                    .FirstOrDefault(c => c.Status == MyShipConnectorStatus.Connected);
+                var dockedGrid = connectedConn?.OtherConnector?.CubeGrid as MyCubeGrid;
+
+                // Inventarios de la nave
+                foreach (var b in GetConstructBlocks(grid))
+                {
+                    if (!b.HasInventory) continue;
+                    var tb = b as IMyTerminalBlock;
+                    string name = string.IsNullOrEmpty(tb?.CustomName) ? (b.BlockDefinition.Id.SubtypeName ?? "Block") : tb.CustomName;
+                    var inv = b.GetInventory(0);
+                    if (inv == null || inv.MaxVolume == 0) continue;
+                    double fill = (double)inv.CurrentVolume / (double)inv.MaxVolume * 100.0;
+                    var items = new List<(string sub, double amt)>();
+                    for (int i = 0; i < inv.ItemCount && items.Count < 5; i++)
+                    {
+                        var it = inv.GetItemAt(i);
+                        if (it == null) continue;
+                        items.Add((it.Value.Type.SubtypeId, (double)it.Value.Amount));
+                    }
+                    string itemsStr = items.Count > 0 ? string.Join(", ", items.Select(x => $"{x.sub}:{x.amt:0}")) : "empty";
+                    sb.AppendLine($"- Ship '{name}' fill={fill:0}% items=[{itemsStr}]");
+                }
+
+                // Inventarios de la base acoplada
+                if (dockedGrid != null)
+                {
+                    foreach (var b in GetConstructBlocks(dockedGrid))
+                    {
+                        if (!b.HasInventory) continue;
+                        var tb = b as IMyTerminalBlock;
+                        string name = string.IsNullOrEmpty(tb?.CustomName) ? (b.BlockDefinition.Id.SubtypeName ?? "Block") : tb.CustomName;
+                        var inv = b.GetInventory(0);
+                        if (inv == null || inv.MaxVolume == 0) continue;
+                        double fill = (double)inv.CurrentVolume / (double)inv.MaxVolume * 100.0;
+                        var items = new List<(string sub, double amt)>();
+                        for (int i = 0; i < inv.ItemCount && items.Count < 5; i++)
+                        {
+                            var it = inv.GetItemAt(i);
+                            if (it == null) continue;
+                            items.Add((it.Value.Type.SubtypeId, (double)it.Value.Amount));
+                        }
+                        string itemsStr = items.Count > 0 ? string.Join(", ", items.Select(x => $"{x.sub}:{x.amt:0}")) : "empty";
+                        sb.AppendLine($"- Base '{name}' fill={fill:0}% items=[{itemsStr}]");
+                    }
+                }
+                else
+                {
+                    sb.AppendLine("- Base: NOT DOCKED (dock first to transfer)");
+                }
+
+                return sb.ToString();
+            }
+            catch { return ""; }
+        }
+
+        private string BuildProduceContext(MyCubeGrid grid)
+        {
+            try
+            {
+                var sb = new StringBuilder();
+                sb.AppendLine("## PRODUCE (choose a blueprint based on Ingredients available)");
+                var allBps = GetAllAssemblerBlueprints();
+                if (allBps == null || allBps.Count == 0) return "";
+
+                // Inventario de la nave (para saber qué ingredientes tiene)
+                var shipInv = GetInventoryAggregate(grid);
+                int shown = 0;
+                foreach (var (subtypeId, displayName, searchText) in allBps)
+                {
+                    if (shown >= 30) break;
+                    // Buscar receta
+                    var defMgr = Sandbox.Definitions.MyDefinitionManager.Static;
+                    var bpDefs = defMgr?.GetBlueprintDefinitions();
+                    if (bpDefs == null) break;
+                    Sandbox.Definitions.MyBlueprintDefinitionBase bp = null;
+                    foreach (var d in bpDefs)
+                    {
+                        if (d != null && d.Public && d.Id.SubtypeName == subtypeId)
+                        { bp = d; break; }
+                    }
+                    if (bp == null || bp.Prerequisites == null || bp.Prerequisites.Length == 0) continue;
+
+                    bool canBuild = true;
+                    var needs = new List<string>();
+                    foreach (var pr in bp.Prerequisites)
+                    {
+                        string sub = pr.Id.SubtypeName;
+                        int qty = (int)pr.Amount;
+                        double have = 0;
+                        foreach (var kv in shipInv)
+                        {
+                            if (kv.Value.SubtypeId.Equals(sub, StringComparison.OrdinalIgnoreCase))
+                                have += kv.Value.TotalAmount;
+                        }
+                        needs.Add($"{sub}:{qty}(have {have:0})");
+                        if (have < qty) canBuild = false;
+                    }
+                    sb.AppendLine($"- {displayName} [{subtypeId}] needs: {string.Join(", ", needs)} | CanBuild: {(canBuild ? "yes" : "no")}");
+                    shown++;
+                }
+                return sb.ToString();
+            }
+            catch { return ""; }
+        }
+
         private void AppendSignalsContext(StringBuilder sb, MyCubeGrid grid, HashSet<string> searchTerms)
         {
             var lines = new List<string>();
             var shipPos = grid.WorldMatrix.Translation;
+            long playerId = Sandbox.Game.World.MySession.Static?.LocalPlayerId ?? 0;
 
-            // 1. GPS: señales persistentes del jugador
+            string DescribeGravityAndAlt(VRageMath.Vector3D pos)
+            {
+                try
+                {
+                    var grav = Sandbox.Game.GameSystems.MyGravityProviderSystem.CalculateNaturalGravityInPoint(pos);
+                    if (grav.LengthSquared() > 0.01)
+                    {
+                        var planet = MyGamePruningStructure.GetClosestPlanet(pos);
+                        double alt = 0;
+                        if (planet != null)
+                        {
+                            var surf = planet.GetClosestSurfacePointGlobal(ref pos);
+                            alt = VRageMath.Vector3D.Distance(pos, surf);
+                        }
+                        return $"Planet alt={alt:0}m";
+                    }
+                    return "Space";
+                }
+                catch { return "?"; }
+            }
+
+            string DescribeRelation(VRageMath.Vector3D pos)
+            {
+                try
+                {
+                    var sphere = new VRageMath.BoundingSphereD(pos, 5.0);
+                    var ents = new List<VRage.Game.Entity.MyEntity>();
+                    MyGamePruningStructure.GetAllTopMostEntitiesInSphere(ref sphere, ents);
+                    foreach (var e in ents)
+                    {
+                        if (e is MyCubeGrid g2)
+                        {
+                            bool enemy = g2.GetFatBlocks<MyCubeBlock>().Any(b =>
+                                b.OwnerId != 0 &&
+                                b.GetUserRelationToOwner(playerId) == VRage.Game.MyRelationsBetweenPlayerAndBlock.Enemies);
+                            bool ally = g2.GetFatBlocks<MyCubeBlock>().Any(b =>
+                                b.OwnerId != 0 &&
+                                (b.GetUserRelationToOwner(playerId) == VRage.Game.MyRelationsBetweenPlayerAndBlock.Friends ||
+                                 b.GetUserRelationToOwner(playerId) == VRage.Game.MyRelationsBetweenPlayerAndBlock.Owner));
+                            if (enemy) return "Enemy";
+                            if (ally) return "Ally";
+                            return "Neutral";
+                        }
+                    }
+                }
+                catch { }
+                return "Unknown";
+            }
+
             try
             {
-                long playerId = Sandbox.ModAPI.MyAPIGateway.Session?.Player?.IdentityId ?? 0;
                 var gpsList = new List<IMyGps>();
                 Sandbox.ModAPI.MyAPIGateway.Session?.GPS?.GetGpsList(playerId, gpsList);
                 foreach (var g in gpsList)
@@ -327,12 +490,14 @@ namespace ClientPlugin
                     if (d > 50000) continue;
                     string q = "gps|" + g.Name.ToLowerInvariant();
                     if (searchTerms.Count == 0 || searchTerms.Any(t => q.Contains(t)))
-                        lines.Add($"- GPS '{g.Name}' pos=({g.Coords.X:0},{g.Coords.Y:0},{g.Coords.Z:0}) dist={d:0}m");
+                    {
+                        string grav = DescribeGravityAndAlt(g.Coords);
+                        lines.Add($"- GPS '{g.Name}' pos=({g.Coords.X:0},{g.Coords.Y:0},{g.Coords.Z:0}) dist={d:0}m [{grav}]");
+                    }
                 }
             }
             catch { }
 
-            // 2. Balizas y antenas de otras grillas
             foreach (var ent in MyEntities.GetEntities())
             {
                 if (!(ent is MyCubeGrid other)) continue;
@@ -348,22 +513,27 @@ namespace ClientPlugin
                     if (b is IMyBeacon beacon && beacon.Enabled && beacon.IsWorking)
                     {
                         double d = VRageMath.Vector3D.Distance(shipPos, beacon.GetPosition());
-                        lines.Add($"- Beacon '{beacon.CustomName}' pos=({beacon.GetPosition().X:0},{beacon.GetPosition().Y:0},{beacon.GetPosition().Z:0}) dist={d:0}m range={beacon.Radius:0}m");
+                        string rel = DescribeRelation(beacon.GetPosition());
+                        string grav = DescribeGravityAndAlt(beacon.GetPosition());
+                        lines.Add($"- Beacon '{beacon.CustomName}' pos=({beacon.GetPosition().X:0},{beacon.GetPosition().Y:0},{beacon.GetPosition().Z:0}) dist={d:0}m range={beacon.Radius:0}m relation={rel} [{grav}]");
                     }
                     else if (b is IMyRadioAntenna ant && ant.Enabled && ant.IsWorking)
                     {
                         double d = VRageMath.Vector3D.Distance(shipPos, ant.GetPosition());
-                        lines.Add($"- Antenna '{ant.CustomName}' pos=({ant.GetPosition().X:0},{ant.GetPosition().Y:0},{ant.GetPosition().Z:0}) dist={d:0}m range={ant.Radius:0}m");
+                        string rel = DescribeRelation(ant.GetPosition());
+                        string grav = DescribeGravityAndAlt(ant.GetPosition());
+                        lines.Add($"- Antenna '{ant.CustomName}' pos=({ant.GetPosition().X:0},{ant.GetPosition().Y:0},{ant.GetPosition().Z:0}) dist={d:0}m range={ant.Radius:0}m relation={rel} [{grav}]");
                     }
                 }
             }
 
             if (lines.Count == 0) return;
-            sb.AppendLine("Signals (use NAVIGATE_SIGNAL|<name>):");
+            sb.AppendLine("## NAVIGATE (choose a waypoint based on Relation, Distance, Gravity and Altitude)");
+            sb.AppendLine("Prefer Ally/Neutral waypoints. Avoid Enemy waypoints. For Planet targets, use altitude >= 250m. For Space targets, altitude is ignored.");
+            sb.AppendLine("Signals (use NAVIGATE|<name>|<x>|<y>|<z>|<speed>|<standoff>|<altitude>):");
             foreach (var l in lines.Take(15)) sb.AppendLine(l);
         }
 
-        // NEW: grids cercanas con bloques (candidatas a GRIND_STEP)
         private void AppendGrindTargetsContext(StringBuilder sb, MyCubeGrid grid, HashSet<string> searchTerms)
         {
             var shipPos = grid.WorldMatrix.Translation;
@@ -373,7 +543,6 @@ namespace ClientPlugin
             {
                 if (!(ent is MyCubeGrid other) || other == grid) continue;
 
-                // No sugerir grids acopladas (no son objetivo de moler)
                 var mechGroup = MyCubeGridGroups.Static?.Mechanical?.GetGroup(grid);
                 if (mechGroup != null && mechGroup.Nodes.Any(n => n.NodeData == other)) continue;
 
@@ -387,12 +556,47 @@ namespace ClientPlugin
                 string q = "grid|" + other.DisplayName.ToLowerInvariant();
                 if (searchTerms.Count > 0 && !searchTerms.Any(t => q.Contains(t))) continue;
 
-                lines.Add($"- Grid '{other.DisplayName}' dist={dGrid:0}m blocks={blockCount}");
+                // Relación con el jugador
+                long playerId = Sandbox.Game.World.MySession.Static?.LocalPlayerId ?? 0;
+                string relation = "Neutral";
+                try
+                {
+                    bool anyEnemy = other.GetFatBlocks<MyCubeBlock>().Any(b =>
+                        b.OwnerId != 0 &&
+                        b.GetUserRelationToOwner(playerId) == VRage.Game.MyRelationsBetweenPlayerAndBlock.Enemies);
+                    bool anyAlly = other.GetFatBlocks<MyCubeBlock>().Any(b =>
+                        b.OwnerId != 0 &&
+                        (b.GetUserRelationToOwner(playerId) == VRage.Game.MyRelationsBetweenPlayerAndBlock.Friends ||
+                         b.GetUserRelationToOwner(playerId) == VRage.Game.MyRelationsBetweenPlayerAndBlock.Owner));
+                    if (anyEnemy) relation = "Enemy";
+                    else if (anyAlly) relation = "Ally";
+                }
+                catch { }
+
+                // Fill del inventario de la nave (para saber si hay espacio)
+                double cargoFill = 0;
+                try
+                {
+                    double total = 0, used = 0;
+                    foreach (var b in GetConstructBlocks(grid))
+                    {
+                        if (!b.HasInventory) continue;
+                        var inv = b.GetInventory(0);
+                        if (inv == null) continue;
+                        total += (double)inv.MaxVolume;
+                        used += (double)inv.CurrentVolume;
+                    }
+                    if (total > 0) cargoFill = (used / total) * 100.0;
+                }
+                catch { }
+
+                lines.Add($"- Grid '{other.DisplayName}' dist={dGrid:0}m blocks={blockCount} relation={relation} shipCargoFill={cargoFill:0}%");
                 if (lines.Count >= 10) break;
             }
 
             if (lines.Count == 0) return;
-            sb.AppendLine("GrindableGrids (use GRIND_STEP|<gridName>):");
+            sb.AppendLine("## GRIND (choose a grid based on Relation, CargoFill and distance)");
+            sb.AppendLine("Prefer Enemy grids. Avoid Ally grids. If shipCargoFill > 85%, unload first.");
             foreach (var l in lines) sb.AppendLine(l);
         }
 
@@ -567,11 +771,11 @@ namespace ClientPlugin
 
         private string GetCompactBlockState(MyCubeBlock b, string subtype)
         {
-            // Si es un bloque con inventario, incluir info compacta de fill
             string baseState = GetBaseBlockState(b, subtype);
             try
             {
-                if (b.HasInventory)
+                // Solo añadir Fill a contenedores de carga y bloques con inventario grande
+                if (b is IMyCargoContainer)
                 {
                     var inv = b.GetInventory(0);
                     if (inv != null && inv.MaxVolume > 0)
@@ -580,22 +784,18 @@ namespace ClientPlugin
                         baseState += $"|Fill:{pct:0}%";
                     }
                 }
+                else if (b.HasInventory)
+                {
+                    var inv = b.GetInventory(0);
+                    if (inv != null && (double)inv.MaxVolume > 10.0)
+                    {
+                        double pct = (double)inv.CurrentVolume / (double)inv.MaxVolume * 100.0;
+                        baseState += $"|Fill:{pct:0}%";
+                    }
+                }
             }
             catch { }
             return baseState;
-        }
-
-        private string GetBlockCode(MyCubeBlock b, int idx, string subtype)
-        {
-            // Código corto y único: "B1", "B2", ... o si tiene nombre custom, "N:Nombre"
-            var tb = b as IMyTerminalBlock;
-            if (tb != null && !string.IsNullOrEmpty(tb.CustomName))
-            {
-                string clean = tb.CustomName.Replace("|", " ").Replace(";", " ");
-                if (clean.Length > 24) clean = clean.Substring(0, 24) + "...";
-                return $"B{idx}";
-            }
-            return $"B{idx}";
         }
 
         private void AppendTacticalThreatsContext(StringBuilder sb, MyCubeGrid grid)
@@ -625,12 +825,29 @@ namespace ClientPlugin
             bool hasOffensive = myBlocks.OfType<Sandbox.ModAPI.IMyOffensiveCombatBlock>().Any(b => b.IsFunctional);
             bool hasDefensive = myBlocks.OfType<Sandbox.ModAPI.IMyDefensiveCombatBlock>().Any(b => b.IsFunctional);
 
+            // Recomendación de modo basada en datos
+            string recommendedMode = "None";
+            if (threats.Count > 0)
+            {
+                if (guns > 0 && hasOffensive) recommendedMode = "Attack";
+                else if (hasDefensive) recommendedMode = "Defend";
+                else if (guns > 0) recommendedMode = "Defend";
+                else recommendedMode = "Flee";
+            }
+            else
+            {
+                recommendedMode = "Patrol or Escort (no threats)";
+            }
+
             if (threats.Count > 0 || guns > 0 || hasOffensive || hasDefensive)
             {
-                sb.AppendLine($"TacticalStatus: Weapons={guns}, AI_Offensive={(hasOffensive ? "Ready" : "None")}, AI_Defensive={(hasDefensive ? "Ready" : "None")}");
+                sb.AppendLine("## AI_MODE (choose based on TacticalStatus and HostileThreats)");
+                sb.AppendLine($"TacticalStatus: Weapons={guns}, AI_Offensive={(hasOffensive ? "Ready" : "None")}, AI_Defensive={(hasDefensive ? "Ready" : "None")}, HostileCount={threats.Count}");
+                sb.AppendLine($"RecommendedMode: {recommendedMode}");
+                sb.AppendLine("Rules: Attack only if HostileCount>0 AND Weapons>0 AND AI_Offensive=Ready. Defend if HostileCount>0 AND AI_Defensive=Ready. Patrol if no threats. Escort if following a player.");
                 if (threats.Count > 0)
                 {
-                    sb.AppendLine("HostileThreats (use COMBAT_MODE|attack or defend):");
+                    sb.AppendLine("HostileThreats (use AI_MODE|attack or defend):");
                     foreach (var t in threats) sb.AppendLine(t);
                 }
             }
