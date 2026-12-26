@@ -882,7 +882,15 @@ namespace ClientPlugin
 
                         string targetType = Extract(a, "targetType");
                         if (string.IsNullOrEmpty(targetType) || targetType == "0") targetType = null;
+
                         var matchedWp = FindBestNavigationWaypoint(grid, destName, targetType);
+                        if (!string.IsNullOrEmpty(_lastOrderText))
+                        {
+                            var orderWp = FindBestNavigationWaypoint(grid, _lastOrderText, "Grid");
+                            if (orderWp != null)
+                                matchedWp = orderWp;
+                        }
+
                         if (matchedWp != null)
                         {
                             destName = matchedWp.Name;
@@ -924,20 +932,16 @@ namespace ClientPlugin
                                     targetPos = targetPos - (dir / totalDist) * standoff;
                             }
 
+                            var altStr = Extract(a, "altitude");
+                            bool hasCustomAlt = float.TryParse(altStr, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float al) && al > 0;
+                            float alt = hasCustomAlt ? al : 60f;
+                            float spd = float.TryParse(speedStr, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float sp) ? sp : 100f;
+
                             var navGrav = Sandbox.Game.GameSystems.MyGravityProviderSystem.CalculateNaturalGravityInPoint(targetPos);
                             if (navGrav.LengthSquared() > 0.01)
-                                targetPos += (-VRageMath.Vector3D.Normalize(navGrav)) * 50.0;
-
-                            var altStr = Extract(a, "altitude");
-                            float spd = float.TryParse(speedStr, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float sp) ? sp : 100f;
-                            float alt = float.TryParse(altStr, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float al) && al > 0 ? al : 250f;
-
-                            // Comprobar que la nave cabe en la ruta (bounding box vs obstáculos)
-                            string fitError = CheckShipFitsRoute(grid, grid.WorldMatrix.Translation, targetPos);
-                            if (!string.IsNullOrEmpty(fitError))
                             {
-                                AbortChainWithExplanation($"Navegación hacia '{destName}'", fitError);
-                                return localFeedback;
+                                double finalHoverAlt = hasCustomAlt ? alt : 50.0;
+                                targetPos += (-VRageMath.Vector3D.Normalize(navGrav)) * finalHoverAlt;
                             }
 
                             string safeName = destName.Replace("|", " ").Replace(";", " ");
@@ -947,7 +951,7 @@ namespace ClientPlugin
                                 return localFeedback;
                             }
                             _currentAutoMode = "NAVIGATE";
-                            localFeedback.Add($"OK|Navegación IA iniciada hacia '{safeName}' ({VRageMath.Vector3D.Distance(grid.WorldMatrix.Translation, targetPos):0} m)");
+                            localFeedback.Add($"OK|Navegación LiDAR iniciada hacia '{safeName}' ({VRageMath.Vector3D.Distance(grid.WorldMatrix.Translation, targetPos):0} m)");
                         }
                         else
                         {
@@ -1031,14 +1035,14 @@ namespace ClientPlugin
 
                         var shipSize = grid.PositionComp.WorldAABB.Size;
                         double shipMaxDim = Math.Max(shipSize.X, Math.Max(shipSize.Y, shipSize.Z));
-                        double preDockStandoff = Math.Max(15.0, shipMaxDim * 1.2 + 8.0);
-                        double dockFinalThreshold = Math.Max(55.0, preDockStandoff + 45.0);
+                        double preDockStandoff = Math.Max(95.0, shipMaxDim * 1.5 + 70.0);
+                        double dockFinalThreshold = Math.Max(150.0, preDockStandoff + 35.0);
 
-                        // Fase 1 (> dockFinalThreshold): acercar con IA nativa hasta preDockStandoff
+                        // Fase 1 (> dockFinalThreshold): acercar con NAVIGATE hasta un punto seguro fuera de la caja de la base
                         if (distToConn > dockFinalThreshold)
                         {
                             var preDockPos = pos + (fwd * preDockStandoff);
-                            if (!SetNativeAiWaypoint(grid, preDockPos, safeName, 25f, true, false, 0f, out string aiErr, flightModeTag: "NAVIGATE"))
+                            if (!SetNativeAiWaypoint(grid, preDockPos, safeName, 35f, true, false, 60f, out string aiErr, flightModeTag: "NAVIGATE", targetGridId: tGridId))
                             {
                                 AbortChainWithExplanation($"Aproximación a '{safeName}'", aiErr);
                                 return localFeedback;
@@ -1077,6 +1081,46 @@ namespace ClientPlugin
                         }
                         _currentAutoMode = "LAND";
                         localFeedback.Add("OK|Iniciando descenso de aterrizaje");
+                        break;
+                    }
+
+                    case "FOLLOW":
+                    {
+                        var targetRaw = (Extract(a, "target") ?? "E1").Trim();
+                        double dist = double.TryParse(Extract(a, "distance"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double d) && d > 0 ? d : 50.0;
+                        double alt = double.TryParse(Extract(a, "altitude"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double al) && al > 0 ? al : 15.0;
+                        bool ram = Extract(a, "ram").Equals("true", StringComparison.OrdinalIgnoreCase);
+                        long targetId = 0;
+                        string targetLabel = targetRaw;
+
+                        if (_trackableEntityMap.TryGetValue(targetRaw, out var mapped))
+                        {
+                            targetId = mapped.entityId;
+                            targetLabel = mapped.name;
+                        }
+                        else
+                        {
+                            string q = NormalizeForMatch(targetRaw);
+                            var byName = _trackableEntityMap.Values.FirstOrDefault(v => NormalizeForMatch(v.name).Contains(q));
+                            if (byName.entityId != 0)
+                            {
+                                targetId = byName.entityId;
+                                targetLabel = byName.name;
+                            }
+                        }
+
+                        AbortMission();
+                        if (targetId == 0)
+                        {
+                            localFeedback.Add($"ERR|No encontré ninguna entidad rastreable '{targetRaw}' en rango.");
+                            break;
+                        }
+
+                        if (StartFollowEntity(grid, targetId, targetLabel, dist, alt, out string followErr))
+                            localFeedback.Add($"OK|Siguiendo a '{targetLabel}' a {dist:0} m de distancia (altitud +{alt:0} m).");
+                        else
+                            localFeedback.Add("ERR|" + followErr);
+                        if (_activeNativeFlight != null) _activeNativeFlight.AllowCollision = ram;
                         break;
                     }
 
@@ -1981,7 +2025,7 @@ namespace ClientPlugin
         }
 
         private static (string name, long targetGridId, VRageMath.Vector3D pos, VRageMath.Vector3D fwd, VRageMath.Vector3D up)?
-            FindNearestDockableConnector(MyCubeGrid myGrid, string query, double maxRange = 2500.0)
+            FindNearestDockableConnector(MyCubeGrid myGrid, string query, double maxRange = 1500.0)
         {
             var myPos = myGrid.WorldMatrix.Translation;
             string q = NormalizeForMatch(query ?? "");
@@ -2051,6 +2095,11 @@ namespace ClientPlugin
                         candidates.Add((dist, cName, otherGrid.EntityId, conn.WorldMatrix.Translation, conn.WorldMatrix.Forward, conn.WorldMatrix.Up));
                 }
             }
+
+            // Si tras llegar a un GPS/destino el nombre pasado por el LLM no coincide con la rejilla,
+            // tomar el conector libre compatible más cercano en el área de llegada (< 400 m)
+            if (candidates.Count == 0 && !string.IsNullOrEmpty(q))
+                return FindNearestDockableConnector(myGrid, "", 400.0);
 
             if (candidates.Count == 0) return null;
             var best = candidates.OrderBy(c => c.dist).First();
@@ -2251,7 +2300,35 @@ namespace ClientPlugin
 
         private static NavWaypoint FindBestNavigationWaypoint(MyCubeGrid grid, string queryName, string targetType = null)
         {
-            var waypoints = GetActiveNavigationWaypoints(grid);
+            var waypoints = GetActiveNavigationWaypoints(grid).ToList();
+
+            // Incluir también las rejillas aliadas/propias cercanas por su nombre real (ej. 'base')
+            if (grid != null)
+            {
+                var myPos = grid.WorldMatrix.Translation;
+                long playerId = Sandbox.Game.World.MySession.Static?.LocalPlayerId ?? 0;
+                foreach (var ent in MyEntities.GetEntities())
+                {
+                    if (!(ent is MyCubeGrid other) || other == grid || string.IsNullOrWhiteSpace(other.DisplayName)) continue;
+                    double d = VRageMath.Vector3D.Distance(myPos, other.WorldMatrix.Translation);
+                    if (d > 10000.0) continue;
+
+                    bool isAlly = other.GetFatBlocks<MyCubeBlock>().Any(b =>
+                        b.OwnerId != 0 &&
+                        (b.GetUserRelationToOwner(playerId) == VRage.Game.MyRelationsBetweenPlayerAndBlock.Owner ||
+                         b.GetUserRelationToOwner(playerId) == VRage.Game.MyRelationsBetweenPlayerAndBlock.Friends));
+
+                    waypoints.Add(new NavWaypoint
+                    {
+                        Name = other.DisplayName,
+                        GridName = other.DisplayName,
+                        Type = "Grid",
+                        Coords = other.PositionComp.WorldAABB.Center,
+                        Relation = isAlly ? "Ally" : "Neutral"
+                    });
+                }
+            }
+
             if (waypoints.Count == 0 || string.IsNullOrWhiteSpace(queryName)) return null;
             if (!string.IsNullOrEmpty(targetType))
             {
@@ -2266,30 +2343,33 @@ namespace ClientPlugin
 
             NavWaypoint best = null;
             int bestScore = 0;
+            var shipOrigin = grid?.WorldMatrix.Translation ?? VRageMath.Vector3D.Zero;
 
             foreach (var w in waypoints)
             {
                 string wNorm = NormalizeForMatch($"{w.Name} {w.GridName}");
                 int score = 0;
 
-                if (NormalizeForMatch(w.Name) == qNorm) score += 150;
-                else if (wNorm.Contains(qNorm)) score += 90;
+                if (NormalizeForMatch(w.Name) == qNorm) score += 180;
+                else if (wNorm.Contains(qNorm)) score += 100;
 
                 foreach (var tok in qTokens)
                 {
-                    if (wNorm.Contains(tok)) score += 40;
+                    if (wNorm.Contains(tok)) score += 45;
                     else if (Levenshtein(tok, NormalizeForMatch(w.Name)) <= 2) score += 25;
                 }
 
-                if ((qNorm.Contains("desconocida") || qNorm.Contains("senal") || qNorm.Contains("capsula")) &&
-                    (wNorm.Contains("unknown") || wNorm.Contains("desconocida") || wNorm.Contains("signal")))
-                    score += 70;
+                if (score == 0) continue; // Nunca elegir un punto cuyo nombre no tenga relación
 
-                // Preferir Ally/Neutral sobre Enemy si hay ambigüedad
+                // Priorizar fuertemente objetivos cercanos si empatan en nombre
+                double dist = VRageMath.Vector3D.Distance(shipOrigin, w.Coords);
+                if (dist < 1000.0) score += 120;
+                else if (dist < 3000.0) score += 50;
+
                 string rel = w.Relation ?? "Unknown";
-                if (rel == "Ally") score += 20;
+                if (rel == "Ally") score += 25;
                 else if (rel == "Neutral") score += 10;
-                else if (rel == "Enemy") score -= 50;
+                else if (rel == "Enemy") score -= 60;
 
                 if (score > bestScore)
                 {
@@ -2299,9 +2379,9 @@ namespace ClientPlugin
             }
 
             if (best != null)
-                Dbg($"[NAV] waypoint '{best.Name}' ({best.Type}, relation={best.Relation ?? "Unknown"}, score={bestScore})");
+                Dbg($"[NAV] waypoint '{best.Name}' ({best.Type}, dist={VRageMath.Vector3D.Distance(shipOrigin, best.Coords):0}m, score={bestScore})");
 
-            return bestScore >= 40 ? best : null;
+            return bestScore >= 60 ? best : null;
         }
     }
 }

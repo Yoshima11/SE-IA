@@ -20,6 +20,7 @@ namespace ClientPlugin
         private readonly ConcurrentDictionary<string, string> _blockCodeMap = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, long> _blockCodeToId = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, long> _blockNameToId = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, (long entityId, string name)> _trackableEntityMap = new(StringComparer.OrdinalIgnoreCase);
         private string _currentAutoMode = "NONE";
 
         private static readonly string[] KnownTerminalProperties =
@@ -298,6 +299,7 @@ namespace ClientPlugin
             AppendSignalsContext(sb, grid, searchTerms);
             AppendGrindTargetsContext(sb, grid, searchTerms);
             AppendTacticalThreatsContext(sb, grid);
+            AppendTrackableEntitiesContext(sb, grid);
 
             string transferContext = BuildTransferContext(grid);
             if (!string.IsNullOrEmpty(transferContext))
@@ -308,6 +310,53 @@ namespace ClientPlugin
                 sb.Append(produceContext);
 
             return sb.ToString();
+        }
+
+        private void AppendTrackableEntitiesContext(StringBuilder sb, MyCubeGrid grid)
+        {
+            _trackableEntityMap.Clear();
+            var shipPos = grid.WorldMatrix.Translation;
+            long playerId = Sandbox.Game.World.MySession.Static?.LocalPlayerId ?? 0;
+            int idx = 1;
+            var lines = new List<string>();
+
+            var localChar = Sandbox.Game.World.MySession.Static?.LocalHumanPlayer?.Character;
+            if (localChar != null)
+            {
+                string code = $"E{idx++}";
+                string pName = Sandbox.Game.World.MySession.Static?.LocalHumanPlayer?.DisplayName ?? "Capitán";
+                double d = VRageMath.Vector3D.Distance(shipPos, localChar.WorldMatrix.Translation);
+                _trackableEntityMap[code] = (localChar.EntityId, pName);
+                lines.Add($"- {code} [Player] '{pName}' dist={d:0}m");
+            }
+
+            foreach (var ent in MyEntities.GetEntities())
+            {
+                if (!(ent is MyCubeGrid other) || other == grid || other.IsStatic) continue;
+                if (MyCubeGridGroups.Static?.Mechanical?.GetGroup(grid)?.Nodes.Any(n => n.NodeData == other) == true)
+                    continue;
+
+                double d = VRageMath.Vector3D.Distance(shipPos, other.WorldMatrix.Translation);
+                if (d > 3000.0) continue;
+
+                string rel = "Neutral";
+                if (other.GetFatBlocks<MyCubeBlock>().Any(b => b.OwnerId != 0 && b.GetUserRelationToOwner(playerId) == VRage.Game.MyRelationsBetweenPlayerAndBlock.Enemies))
+                    rel = "Enemy";
+                else if (other.GetFatBlocks<MyCubeBlock>().Any(b => b.OwnerId != 0 && (b.GetUserRelationToOwner(playerId) == VRage.Game.MyRelationsBetweenPlayerAndBlock.Owner || b.GetUserRelationToOwner(playerId) == VRage.Game.MyRelationsBetweenPlayerAndBlock.Friends)))
+                    rel = "Ally";
+
+                string code = $"E{idx++}";
+                double spd = other.Physics?.LinearVelocity.Length() ?? 0.0;
+                _trackableEntityMap[code] = (other.EntityId, other.DisplayName);
+                lines.Add($"- {code} [Ship|{rel}] '{other.DisplayName}' dist={d:0}m speed={spd:0}m/s");
+                if (lines.Count >= 8) break;
+            }
+
+            if (lines.Count > 0)
+            {
+                sb.AppendLine("## FOLLOW (track any player or moving ship using its code E1, E2...)");
+                foreach (var l in lines) sb.AppendLine(l);
+            }
         }
 
         private string BuildTransferContext(MyCubeGrid grid)
@@ -479,6 +528,25 @@ namespace ClientPlugin
                 return "Unknown";
             }
 
+            // 1. Rejillas aliadas/neutrales en rango visual/radar cercano (<= 15 km)
+            foreach (var ent in MyEntities.GetEntities())
+            {
+                if (!(ent is MyCubeGrid other) || other == grid || string.IsNullOrWhiteSpace(other.DisplayName)) continue;
+                if (MyCubeGridGroups.Static?.Mechanical?.GetGroup(grid)?.Nodes.Any(n => n.NodeData == other) == true)
+                    continue;
+
+                double d = VRageMath.Vector3D.Distance(shipPos, other.WorldMatrix.Translation);
+                if (d > 15000.0) continue;
+
+                string rel = DescribeRelation(other.WorldMatrix.Translation);
+                if (rel == "Enemy") continue;
+
+                string grav = DescribeGravityAndAlt(other.WorldMatrix.Translation);
+                var center = other.PositionComp.WorldAABB.Center;
+                lines.Add($"- Grid '{other.DisplayName}' pos=({center.X:0},{center.Y:0},{center.Z:0}) dist={d:0}m relation={rel} [{grav}]");
+            }
+
+            // 2. Marcadores GPS: disponibles a CUALQUIER distancia (sin límite de metros)
             try
             {
                 var gpsList = new List<IMyGps>();
@@ -487,7 +555,6 @@ namespace ClientPlugin
                 {
                     if (g == null || string.IsNullOrEmpty(g.Name)) continue;
                     double d = VRageMath.Vector3D.Distance(shipPos, g.Coords);
-                    if (d > 50000) continue;
                     string q = "gps|" + g.Name.ToLowerInvariant();
                     if (searchTerms.Count == 0 || searchTerms.Any(t => q.Contains(t)))
                     {
@@ -498,21 +565,18 @@ namespace ClientPlugin
             }
             catch { }
 
+            // 3. Balizas y Antenas: SOLO si la nave está dentro de su radio real de emisión (d <= Radius)
             foreach (var ent in MyEntities.GetEntities())
             {
-                if (!(ent is MyCubeGrid other)) continue;
-                if (other == grid) continue;
-                double dGrid = VRageMath.Vector3D.Distance(shipPos, other.WorldMatrix.Translation);
-                if (dGrid > 30000) continue;
+                if (!(ent is MyCubeGrid other) || other == grid) continue;
 
                 foreach (var b in other.GetFatBlocks<MyCubeBlock>())
                 {
-                    var tb = b as IMyTerminalBlock;
-                    if (tb == null) continue;
-
                     if (b is IMyBeacon beacon && beacon.Enabled && beacon.IsWorking)
                     {
                         double d = VRageMath.Vector3D.Distance(shipPos, beacon.GetPosition());
+                        if (d > beacon.Radius) continue; // Fuera de alcance de emisión
+
                         string rel = DescribeRelation(beacon.GetPosition());
                         string grav = DescribeGravityAndAlt(beacon.GetPosition());
                         lines.Add($"- Beacon '{beacon.CustomName}' pos=({beacon.GetPosition().X:0},{beacon.GetPosition().Y:0},{beacon.GetPosition().Z:0}) dist={d:0}m range={beacon.Radius:0}m relation={rel} [{grav}]");
@@ -520,6 +584,8 @@ namespace ClientPlugin
                     else if (b is IMyRadioAntenna ant && ant.Enabled && ant.IsWorking)
                     {
                         double d = VRageMath.Vector3D.Distance(shipPos, ant.GetPosition());
+                        if (d > ant.Radius) continue; // Fuera de alcance de emisión
+
                         string rel = DescribeRelation(ant.GetPosition());
                         string grav = DescribeGravityAndAlt(ant.GetPosition());
                         lines.Add($"- Antenna '{ant.CustomName}' pos=({ant.GetPosition().X:0},{ant.GetPosition().Y:0},{ant.GetPosition().Z:0}) dist={d:0}m range={ant.Radius:0}m relation={rel} [{grav}]");
@@ -529,9 +595,9 @@ namespace ClientPlugin
 
             if (lines.Count == 0) return;
             sb.AppendLine("## NAVIGATE (choose a waypoint based on Relation, Distance, Gravity and Altitude)");
-            sb.AppendLine("Prefer Ally/Neutral waypoints. Avoid Enemy waypoints. For Planet targets, use altitude >= 250m. For Space targets, altitude is ignored.");
-            sb.AppendLine("Signals (use NAVIGATE|<name>|<x>|<y>|<z>|<speed>|<standoff>|<altitude>):");
-            foreach (var l in lines.Take(15)) sb.AppendLine(l);
+            sb.AppendLine("Prefer Ally/Neutral waypoints. Avoid Enemy waypoints. For Planet targets, use altitude >= 200m. For Space targets >= 5000m, Jump Drive is used automatically if available.");
+            sb.AppendLine("Signals & Destinations:");
+            foreach (var l in lines.Take(18)) sb.AppendLine(l);
         }
 
         private void AppendGrindTargetsContext(StringBuilder sb, MyCubeGrid grid, HashSet<string> searchTerms)

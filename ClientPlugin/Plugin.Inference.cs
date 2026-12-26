@@ -126,9 +126,9 @@ namespace ClientPlugin
                 ContextSize = ContextSize,
                 GpuLayerCount = 99,
                 MainGpu = 0,
-                Threads = 2,
-                BatchSize = 200,
-                UBatchSize = 200,
+                Threads = 3,
+                BatchSize = 100,
+                UBatchSize = 100,
                 FlashAttention = true
             };
 

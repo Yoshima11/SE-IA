@@ -27,7 +27,7 @@ namespace ClientPlugin
             "8. TRANSFER: {\"action\":\"TRANSFER\",\"from\":\"base|ship|player|B1\",\"to\":\"ship|base|player|B2\",\"item\":\"SteelPlate|ALL\",\"count\":100}\n" +
             "9. PRODUCE: {\"action\":\"PRODUCE\",\"block\":\"auto\",\"item\":\"SteelPlate\",\"count\":50,\"mode\":\"craft|disassemble\"}\n" +
             "10. BLOCK: {\"action\":\"BLOCK\",\"blocks\":[\"B1\"],\"cmd\":\"TurnOn|TurnOff|Toggle|OpenDoor|CloseDoor|Extend|Retract|Reverse|Disconnect|Unlock|Lock|Attach|Detach|Trigger|Jump|ShootOnce|Shoot|StopShoot\"} OR {\"action\":\"BLOCK\",\"blocks\":[\"B1\"],\"prop\":\"Color|Intensity|Radius|Range|Velocity|Angle|Stockpile|ChargeMode|Depressurize|AutoLock|Name|ShowOnHUD\",\"val\":\"<v>\"}\n" +
-            "11. AI_MODE: {\"action\":\"AI_MODE\",\"mode\":\"attack|defend|patrol|escort\",\"radius\":300,\"distance\":60}\n" +
+            "11. AI_MODE / FOLLOW: {\"action\":\"AI_MODE\",\"mode\":\"attack|defend|patrol\",\"radius\":300} | {\"action\":\"FOLLOW\",\"target\":\"E1\",\"distance\":50,\"altitude\":15}\n" +
             "12. REPLY: {\"action\":\"DONE\",\"text\":\"<Spanish summary>\"} | {\"action\":\"SAY\",\"text\":\"<Spanish answer>\"} | {\"action\":\"CHAT\"}\n" +
             "13. INSPECT_BLOCK: {\"action\":\"INSPECT_BLOCK\",\"block\":\"B1\"} — returns all properties and values of a block.\n" +
             "14. INSPECT_INVENTORY: {\"action\":\"INSPECT_INVENTORY\",\"block\":\"B1|ALL\"} — returns items in a block's inventory (or all).\n" +
@@ -84,6 +84,14 @@ namespace ClientPlugin
             "Order: ve al Enemigo\n" +
             "[{\"action\":\"SAY\",\"text\":\"El Enemigo es un objetivo hostil. No recomiendo navegar hacia allí sin preparación de combate.\"}]\n" +
             "\n" +
+            "## FOLLOW examples:\n" +
+            "- E1 [Player] 'Capitán' dist=20m\n" +
+            "- E2 [Ship|Ally] 'Perforadora MK1' dist=180m speed=15m/s\n" +
+            "Order: sígueme a 20 metros\n" +
+            "[{\"action\":\"FOLLOW\",\"target\":\"E1\",\"distance\":20,\"altitude\":12}]\n" +
+            "\n" +
+            "Order: sigue a la Perforadora MK1 a 100 metros de distancia y 40 de altura\n" +
+            "[{\"action\":\"FOLLOW\",\"target\":\"E2\",\"distance\":100,\"altitude\":40}]\n" +
             "## AI_MODE examples:\n" +
             "TacticalStatus: Weapons=4, AI_Offensive=Ready, AI_Defensive=Ready, HostileCount=1, RecommendedMode=Attack\n" +
             "Order: ataca al enemigo\n" +
