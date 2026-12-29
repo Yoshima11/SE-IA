@@ -83,8 +83,10 @@ namespace ClientPlugin
                 if (!(ent is MyCubeGrid other)) continue;
                 if (other == grid) continue;
 
+                // Grids a 15 km (igual que AppendSignalsContext). Antes 30 km, lo que
+                // permitía al LLM ver grids a 17+ km que no debería.
                 double dGrid = VRageMath.Vector3D.Distance(shipPos, other.WorldMatrix.Translation);
-                if (dGrid > 30000) continue;
+                if (dGrid > 15000) continue;
 
                 string relation = ComputeRelation(other);
 
@@ -103,6 +105,9 @@ namespace ClientPlugin
                     if (!(b is IMyTerminalBlock tb)) continue;
                     if (b is IMyBeacon beacon && beacon.Enabled && beacon.IsWorking)
                     {
+                        // Solo si la nave está dentro del radio de emisión
+                        double d = VRageMath.Vector3D.Distance(shipPos, beacon.GetPosition());
+                        if (d > beacon.Radius) continue;
                         result.Add(new NavWaypoint
                         {
                             Name = beacon.CustomName,
@@ -115,6 +120,8 @@ namespace ClientPlugin
                     }
                     else if (b is IMyRadioAntenna ant && ant.Enabled && ant.IsWorking)
                     {
+                        double d = VRageMath.Vector3D.Distance(shipPos, ant.GetPosition());
+                        if (d > ant.Radius) continue;
                         result.Add(new NavWaypoint
                         {
                             Name = ant.CustomName,

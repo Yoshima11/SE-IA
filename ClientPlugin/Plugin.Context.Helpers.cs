@@ -385,7 +385,6 @@ namespace ClientPlugin
             {
                 _weldTargetMap.Clear();
                 var shipPos = grid.WorldMatrix.Translation;
-                int idx = 1;
 
                 foreach (var ent in MyEntities.GetEntities())
                 {
@@ -402,10 +401,12 @@ namespace ClientPlugin
                         var missing = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
                         slim.GetMissingComponents(missing);
 
-                        string code = $"W{idx++}";
-                        string label = slim.FatBlock is IMyTerminalBlock tb && !string.IsNullOrEmpty(tb.CustomName)
+                        // Código estable por EntityId: W123 siempre apunta al mismo bloque físico
+                        string code = $"W{(slim.FatBlock?.EntityId ?? other.EntityId) % 1000}";
+                        var tb = slim.FatBlock as IMyTerminalBlock;
+                        string label = !string.IsNullOrEmpty(tb?.CustomName)
                             ? tb.CustomName
-                            : slim.BlockDefinition.Id.SubtypeName;
+                            : (slim.BlockDefinition?.DisplayNameText ?? slim.BlockDefinition?.Id.SubtypeName ?? "Bloque");
                         double dist = VRageMath.Vector3D.Distance(shipPos, other.GridIntegerToWorld(slim.Position));
 
                         _weldTargetMap[code] = new WeldTargetInfo
@@ -424,7 +425,12 @@ namespace ClientPlugin
                     if (_weldTargetMap.Count >= 15) break;
                 }
 
-                if (_weldTargetMap.Count == 0) return "";
+                if (_weldTargetMap.Count == 0)
+                {
+                    Dbg($"[context] BuildWeldTargetsContext: 0 weld targets found near '{grid.DisplayName}'");
+                    return "";
+                }
+                Dbg($"[context] BuildWeldTargetsContext: {_weldTargetMap.Count} weld targets found");
                 var sb = new StringBuilder();
                 sb.AppendLine("## WELD (choose a W1, W2... based on Needs vs ShipHas and Accessible)");
                 sb.AppendLine("Each entry: Code [Label|Integrity%] on Grid (dist) -> Needs: components | ShipHas: yes/no | Accessible: yes/no");

@@ -23,7 +23,7 @@ namespace ClientPlugin
 
         private readonly object _inferenceLock = new object();
 
-        private const uint ContextSize = 16000;
+        private const uint ContextSize = 15000;
 
         [DllImport("libc", SetLastError = true)]
         private static extern int unsetenv(string name);
@@ -58,63 +58,44 @@ namespace ClientPlugin
             var vulkanDir = Path.Combine(nativeRoot, "vulkan");
             var cudaDir = Path.Combine(nativeRoot, "cuda12");
 
-            var searchDirs = new List<string>();
-            if (Directory.Exists(vulkanDir)) searchDirs.Add(vulkanDir);
-            if (Directory.Exists(cudaDir)) searchDirs.Add(cudaDir);
-            searchDirs.Add(nativeRoot);
-            searchDirs.Add(pluginDir);
-
-            var searchArray = searchDirs.ToArray();
-            Dbg("Directorios de búsqueda nativa: " + string.Join(", ", searchArray));
-
             var libName = RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "llama.dll" : "libllama.so";
-            string llamaPath = null;
-            foreach (var dir in searchArray)
-            {
-                if (!Directory.Exists(dir)) continue;
-                var candidate = Directory.GetFiles(dir, libName, SearchOption.AllDirectories).FirstOrDefault();
-                if (candidate != null) { llamaPath = candidate; break; }
-            }
 
-            if (llamaPath == null)
-                throw new FileNotFoundException($"No se encontró '{libName}' en {string.Join(", ", searchArray)}");
+            // Elegir backend: Vulkan primero, luego CUDA, luego raíz
+            string libDir = null;
+            if (Directory.Exists(vulkanDir) && File.Exists(Path.Combine(vulkanDir, libName)))
+                libDir = vulkanDir;
+            else if (Directory.Exists(cudaDir) && File.Exists(Path.Combine(cudaDir, libName)))
+                libDir = cudaDir;
+            else if (File.Exists(Path.Combine(nativeRoot, libName)))
+                libDir = nativeRoot;
 
-            var libDir = Path.GetDirectoryName(llamaPath);
+            if (libDir == null)
+                throw new FileNotFoundException($"No se encontró '{libName}' en {vulkanDir}, {cudaDir} ni {nativeRoot}");
+
+            var llamaPath = Path.Combine(libDir, libName);
             Dbg($"LLamaSharp usando librería nativa: {llamaPath}");
 
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
             {
-                foreach (var dep in new[] { "libggml-base.so", "libggml-vulkan.so", "libggml-cpu.so", "libggml.so" })
+                // Precargar dependencias en orden (evita problemas de RUNPATH y de WithLibrary ausente)
+                foreach (var dep in new[] { "libggml-base.so", "libggml.so", "libggml-vulkan.so", "libggml-cpu.so", "libmtmd.so" })
                 {
-                    var depPath = Directory.GetFiles(libDir, dep, SearchOption.AllDirectories).FirstOrDefault();
-                    if (depPath != null)
+                    var depPath = Path.Combine(libDir, dep);
+                    if (File.Exists(depPath))
                     {
                         try { NativeLibrary.Load(depPath); Dbg($"Dependencia cargada: {depPath}"); }
                         catch (Exception ex) { Dbg($"WARN {dep}: {ex.Message}"); }
                     }
                 }
-
-                try
-                {
-                    var prev = Environment.CurrentDirectory;
-                    Environment.CurrentDirectory = libDir;
-                    ggml_backend_load_all_from_path(libDir);
-                    Environment.CurrentDirectory = prev;
-                    ulong devCount = (ulong)ggml_backend_dev_count();
-                    Dbg($"Dispositivos ggml detectados: {devCount}");
-                    for (ulong i = 0; i < devCount; i++)
-                    {
-                        var dev = ggml_backend_dev_get((UIntPtr)i);
-                        string desc = Marshal.PtrToStringUTF8(ggml_backend_dev_description(dev)) ?? "?";
-                        Dbg($"  Device[{i}]: {desc}");
-                    }
-                }
-                catch (Exception ex) { Dbg("WARN ggml_backend_load_all_from_path: " + ex.Message); }
             }
 
+            // Precargar libllama.so también (para que el loader del sistema la tenga en memoria)
+            try { NativeLibrary.Load(llamaPath); Dbg($"libllama precargada: {llamaPath}"); }
+            catch (Exception ex) { Dbg($"WARN precarga libllama: {ex.Message}"); }
+
+            // Configurar LLamaSharp: ruta de búsqueda + librería explícita
             NativeLibraryConfig.All
                 .WithSearchDirectory(libDir)
-                .WithLibrary(libName, llamaPath)
                 .WithLogCallback((level, message) =>
                 {
                     if (level >= LLamaLogLevel.Info)
@@ -132,7 +113,7 @@ namespace ClientPlugin
                 FlashAttention = true
             };
 
-            Dbg($"Cargando modelo GGUF (Context={ContextSize}, Batch=64, FlashAttn=true): {ggufFile}");
+            Dbg($"Cargando modelo GGUF (Context={ContextSize}, Batch=100, FlashAttn=true): {ggufFile}");
             _llamaModel = LLamaWeights.LoadFromFile(_modelParams);
 
             string sysInfo = Marshal.PtrToStringUTF8(NativeApi.llama_print_system_info()) ?? "";
@@ -258,7 +239,8 @@ namespace ClientPlugin
                         Temperature = 0.0f,
                         TopK = 1,
                         RepeatPenalty = 1.15f
-                    }
+                    },
+                    OverflowStrategy = ContextOverflowStrategy.TruncateAndReprefill
                 };
 
                 var sb = new StringBuilder();

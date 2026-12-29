@@ -17,7 +17,8 @@ namespace ClientPlugin
             "- Observations: execution feedback from previous steps.\n" +
             "\n" +
             "## 16 ATOMIC TOOLS (JSON ACTIONS)\n" +
-            "1. NAVIGATE: {\"action\":\"NAVIGATE\",\"name\":\"Base\",\"x\":100.5,\"y\":200.0,\"z\":-300.5,\"speed\":100,\"distance\":100,\"altitude\":250}\n" +
+            "1. NAVIGATE: {\"action\":\"NAVIGATE\",\"name\":\"Base\",\"x\":100.5,\"y\":200.0,\"z\":-300.5,\"speed\":100,\"distance\":60,\"altitude\":150}\n" +
+            "   NOTE: altitude is the CRUISE altitude above terrain during the trip. On planets, ALWAYS keep altitude between 100 and 350 m (NEVER use > 400 m in atmosphere, or atmospheric thrusters will lose lift). The ship descends automatically on arrival.\n" +
             "2. MOVE_REL: {\"action\":\"MOVE_REL\",\"axis\":\"up|down|forward|backward|left|right\",\"meters\":50}\n" +
             "3. LAND: {\"action\":\"LAND\"}\n" +
             "4. DOCK: {\"action\":\"DOCK\",\"target\":\"Conector Soldador\"}\n" +
@@ -41,9 +42,15 @@ namespace ClientPlugin
             "## RULES\n" +
             "- Output a sequential JSON array for multi-step orders (e.g. NAVIGATE -> DOCK -> TRANSFER -> NAVIGATE -> DOCK -> TRANSFER).\n" +
             "- NEVER use BLOCK Connect on an Unconnected connector; ALWAYS use DOCK.\n" +
+            "- When the order asks to dock/atraca/acopla at a distant base or signal, ALWAYS chain NAVIGATE followed by DOCK (e.g. [{\"action\":\"NAVIGATE\",...},{\"action\":\"DOCK\",\"target\":\"Base\"}]).\n" +
             "- Check TacticalStatus before AI_MODE attack: if Weapons=0 or AI_Offensive=None, explain with SAY.\n" +
             "- For questions about ship weight, lift capacity, flight capability or recipes, output [{\"action\":\"CHAT\"}].\n" +
             "- READ the rich context sections (## WELD, ## GRIND, ## DOCKING, ## TRANSFER, ## PRODUCE, ## DOCKING) and REASON about which option is best.\n" +
+            "- CRITICAL: If the order mentions 'suelda', 'soldar', 'repara', 'welda', 'weld', 'amola', 'grind' you MUST use WELD_STEP or GRIND_STEP. NEVER use BLOCK TurnOn on a tool.\n" +
+            "- RESTOCK: If CurrentlySoldering: Wn is in the context and you need to restock, output DOCK + TRANSFER + WELD_STEP Wn (the SAME Wn). Do NOT pick a different Wn. The plugin will resume the same block after restock.\n" +
+            "  Example WRONG: order 'suelda los bloques' -> [{\"action\":\"BLOCK\",\"blocks\":[\"B2\"],\"cmd\":\"TurnOn\"}]  ← INCORRECT\n" +
+            "  Example RIGHT: order 'suelda los bloques' -> [{\"action\":\"WELD_STEP\",\"target\":\"W1\"}]  ← CORRECT\n" +
+            "  If there are no W1..Wn in the context, respond with SAY: 'No hay bloques incompletos para soldar.'\n" +
             "  Example WELD: 'W1 needs SteelPlate:3 | ShipHas: yes | Accessible: yes' vs 'W2 needs Construction:5 | ShipHas: no | Accessible: yes'.\n" +
             "  Reason: 'I have SteelPlate, not Construction. Choose W1. If I need Construction, first TRANSFER from base.'\n" +
             "  Example GRIND: 'Grid SmallShip relation=Enemy shipCargoFill=30%' vs 'Grid BaseAliada relation=Ally shipCargoFill=30%'.\n" +
@@ -57,6 +64,8 @@ namespace ClientPlugin
             "- INSPECT_BLOCK and INSPECT_INVENTORY are NOT cmd values of BLOCK; they are separate actions.\n" +
             "\n" +
             "## EXAMPLES\n" +
+            "Order: ve a Base Minera y acóplate\n" +
+            "[{\"action\":\"NAVIGATE\",\"name\":\"Base Minera\",\"x\":1200,\"y\":300,\"z\":4500,\"speed\":100,\"distance\":60,\"altitude\":150},{\"action\":\"DOCK\",\"target\":\"Base Minera\"}]\n" +
             "Signals:\n" +
             "- GPS 'pos 1' pos=(56659,-3670,20813) dist=120m\n" +
             "Order: acércate a 40 metros de pos 1\n" +
@@ -79,7 +88,8 @@ namespace ClientPlugin
             "- GPS 'Base Minera' pos=(1200,300,4500) dist=2400m [Planet alt=250m]\n" +
             "- Beacon 'Enemigo' pos=(800,100,300) dist=800m range=500m relation=Enemy [Planet alt=100m]\n" +
             "Order: ve a la Base Minera\n" +
-            "[{\"action\":\"NAVIGATE\",\"name\":\"Base Minera\",\"x\":1200,\"y\":300,\"z\":4500,\"speed\":100,\"distance\":100,\"altitude\":250}]\n" +
+            "[{\"action\":\"NAVIGATE\",\"name\":\"Base Minera\",\"x\":1200,\"y\":300,\"z\":4500,\"speed\":100,\"distance\":100,\"altitude\":150}]\n" +
+            "Use altitude between 100 and 300 m\n" +
             "\n" +
             "Order: ve al Enemigo\n" +
             "[{\"action\":\"SAY\",\"text\":\"El Enemigo es un objetivo hostil. No recomiendo navegar hacia allí sin preparación de combate.\"}]\n" +
