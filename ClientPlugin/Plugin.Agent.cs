@@ -35,6 +35,8 @@ namespace ClientPlugin
             public string GrindTargetCode;
             public VRageMath.Vector3I? WeldSingleBlockPos;
             public VRageMath.Vector3I? GrindSingleBlockPos;
+            public DateTime LastWeldInvLogUtc = DateTime.MinValue;
+            public VRageMath.Vector3I? LastWeldInvLogPos;
         }
 
         private sealed class WeldTargetInfo
@@ -50,7 +52,46 @@ namespace ClientPlugin
         }
 
         private readonly Dictionary<string, WeldTargetInfo> _weldTargetMap = new(StringComparer.OrdinalIgnoreCase);
-        private ActiveMission _mission;
+        private readonly Dictionary<long, ActiveMission> _missionsByGrid = new();
+        private long _currentMissionGridId;
+
+        private ActiveMission _mission
+        {
+            get
+            {
+                if (_currentMissionGridId != 0 && _missionsByGrid.TryGetValue(_currentMissionGridId, out var cur))
+                    return cur;
+                foreach (var kv in _missionsByGrid)
+                    return kv.Value;
+                return null;
+            }
+            set
+            {
+                if (value == null)
+                {
+                    if (_currentMissionGridId != 0)
+                        _missionsByGrid.Remove(_currentMissionGridId);
+                    _currentMissionGridId = 0;
+                }
+                else
+                {
+                    _missionsByGrid[value.TargetGridId] = value;
+                    _currentMissionGridId = value.TargetGridId;
+                }
+            }
+        }
+
+        private DateTime _lastWeldInvLogUtc
+        {
+            get => _mission != null ? _mission.LastWeldInvLogUtc : DateTime.MinValue;
+            set { if (_mission != null) _mission.LastWeldInvLogUtc = value; }
+        }
+
+        private VRageMath.Vector3I? _lastWeldInvLogPos
+        {
+            get => _mission?.LastWeldInvLogPos;
+            set { if (_mission != null) _mission.LastWeldInvLogPos = value; }
+        }
 
         private void StartMission(string goal, MyCubeGrid grid)
         {
@@ -66,17 +107,19 @@ namespace ClientPlugin
 
         private void AbortMission(string reason = null)
         {
-            // Detener IA nativa si estaba activa
-            if (_activeNativeFlight != null)
+            long abortGid = _mission != null ? _mission.TargetGridId : _currentMissionGridId;
+            if (abortGid != 0)
             {
-                var grid = MyEntities.GetEntityById(_activeNativeFlight.GridId) as MyCubeGrid;
+                var grid = MyEntities.GetEntityById(abortGid) as MyCubeGrid;
                 if (grid != null) StopNativeAi(grid);
-                _activeNativeFlight = null;
+                _missionsByGrid.Remove(abortGid);
+                if (_currentMissionGridId == abortGid) _currentMissionGridId = 0;
             }
-
-            _mission = null;
-            _activeSequences.Clear();
-            _currentAutoMode = "NONE";
+            if (_missionsByGrid.Count == 0)
+            {
+                _activeSequences.Clear();
+                _currentAutoMode = "NONE";
+            }
             if (!string.IsNullOrEmpty(reason))
                 ShowChat(reason);
         }
@@ -143,6 +186,20 @@ namespace ClientPlugin
 
         private void ProcessActiveMission()
         {
+            if (_missionsByGrid.Count == 0) return;
+            var ids = _missionsByGrid.Keys.ToList();
+            for (int i = 0; i < ids.Count; i++)
+            {
+                long gid = ids[i];
+                if (!_missionsByGrid.ContainsKey(gid)) continue;
+                _currentMissionGridId = gid;
+                _currentFlightGridId = gid;
+                ProcessSingleActiveMission();
+            }
+        }
+
+        private void ProcessSingleActiveMission()
+        {
             if (_mission == null || _inferenceBusy || _mission.WaitingForPb) return;
 
             if (_mission.WaitingForGrind)
@@ -151,7 +208,7 @@ namespace ClientPlugin
                 if (now < _mission.NextWorkCheckUtc) return;
                 _mission.NextWorkCheckUtc = now.AddMilliseconds(350);
 
-                var (_, droneGrid) = FindTarget(_mission.TargetGridName, silent: true);
+                var droneGrid = MyEntities.GetEntityById(_mission.TargetGridId) as MyCubeGrid;
                 var targetGrid = MyEntities.GetEntityById(_mission.GrindTargetGridId) as MyCubeGrid;
                 if (droneGrid == null || targetGrid == null)
                 {
@@ -160,13 +217,43 @@ namespace ClientPlugin
                     return;
                 }
 
-                if (GetCargoFillPct(droneGrid) >= 92.0)
+                double cargoPct = GetCargoFillPct(droneGrid);
+                double curMassKg = droneGrid.Physics?.Mass ?? 0.0;
+                double maxSafeKg = GetMaxSafeLoadableMassKg(droneGrid);
+                bool tooHeavy = maxSafeKg < double.MaxValue && curMassKg >= maxSafeKg;
+
+                if (cargoPct >= 88.0 || tooHeavy)
                 {
                     _mission.WaitingForGrind = false;
                     _mission.WaitingForApproach = false;
                     _currentAutoMode = "NONE";
                     StopNativeAi(droneGrid);
-                    ScheduleAgentStep(droneGrid, "GRIND_STEP paused: ship cargo is >= 92% full. Unload to base before resuming.");
+
+                    string reasonTag = tooHeavy
+                        ? $"límite de peso ({curMassKg:0} kg >= {maxSafeKg:0} kg / 85% empuje)"
+                        : $"carga llena ({cargoPct:0}%)";
+
+                    var conn = FindNearestDockableConnector(droneGrid, "", 1500.0);
+                    if (conn != null && conn.Value.targetGridId != targetGrid.EntityId)
+                    {
+                        var autoSteps = new List<string>
+                        {
+                            $"{{\"action\":\"DOCK\",\"target\":\"{conn.Value.name}\"}}",
+                            "{\"action\":\"TRANSFER\",\"direction\":\"to_base\",\"item\":\"ALL\",\"count\":999999}",
+                            $"{{\"action\":\"GRIND_STEP\",\"target\":\"{targetGrid.DisplayName}\"}}"
+                        };
+                        while (_mission.PendingStepJsons.Count > 0)
+                            autoSteps.Add(_mission.PendingStepJsons.Dequeue());
+                        foreach (var s in autoSteps)
+                            _mission.PendingStepJsons.Enqueue(s);
+
+                        Dbg($"[grind-unload] Descarga automática por {reasonTag} -> conector '{conn.Value.name}'.");
+                        string firstStep = _mission.PendingStepJsons.Dequeue();
+                        ExecuteSinglePlanStep($"[{firstStep}]", droneGrid, out _);
+                        return;
+                    }
+
+                    ScheduleAgentStep(droneGrid, $"GRIND_STEP paused due to {reasonTag}. No dockable base connector found within 1500m to unload.");
                     return;
                 }
 
@@ -190,38 +277,7 @@ namespace ClientPlugin
                 }
 
                 var (blkPos, approachNormal) = nextBlock.Value;
-                var workPos = FindClearWorkPosition(droneGrid, targetGrid, blkPos, approachNormal, isWeld: false);
-
-                var gravWork = Sandbox.Game.GameSystems.MyGravityProviderSystem.CalculateNaturalGravityInPoint(workPos);
-                var upWork = gravWork.LengthSquared() > 0.01 ? -VRageMath.Vector3D.Normalize(gravWork) : droneGrid.WorldMatrix.Up;
-
-                bool targetChanged = _activeNativeFlight == null ||
-                                     _activeNativeFlight.Mode != "GRIND" ||
-                                     !_activeNativeFlight.WorkBlockPos.HasValue ||
-                                     VRageMath.Vector3D.DistanceSquared(_activeNativeFlight.WorkBlockPos.Value, blkPos) > 0.1;
-
-                if (targetChanged)
-                {
-                    double moveDist = VRageMath.Vector3D.Distance(GetShipPos(droneGrid), workPos);
-                    if (moveDist > 4.0)
-                    {
-                        var hopPos = workPos + upWork * 4.5;
-                        var finalWp = new[] { new Sandbox.ModAPI.Ingame.MyWaypointInfo("Moliendo", workPos) };
-                        SetNativeAiWaypoint(droneGrid, hopPos, "GrindHop", 10f, true, true, 0f, out _, customWaypoints: finalWp, flightModeTag: "GRIND", targetGridId: targetGrid.EntityId);
-                    }
-                    else
-                    {
-                        SetNativeAiWaypoint(droneGrid, workPos, "Moliendo", 8f, true, true, 0f, out _, flightModeTag: "GRIND", targetGridId: targetGrid.EntityId);
-                    }
-                }
-
-                if (_activeNativeFlight != null)
-                {
-                    _activeNativeFlight.FinalTargetPos = workPos;
-                    _activeNativeFlight.WorkBlockPos = blkPos;
-                    _activeNativeFlight.WorkTargetGridId = targetGrid.EntityId;
-                    _activeNativeFlight.IsWeldWork = false;
-                }
+                RouteToWorkBlock(droneGrid, targetGrid, blkPos, approachNormal, isWeld: false);
             }
 
             if (_mission.WaitingForWeld)
@@ -230,7 +286,7 @@ namespace ClientPlugin
                 if (now < _mission.NextWorkCheckUtc) return;
                 _mission.NextWorkCheckUtc = now.AddMilliseconds(350);
 
-                var (_, droneGrid) = FindTarget(_mission.TargetGridName, silent: true);
+                var droneGrid = MyEntities.GetEntityById(_mission.TargetGridId) as MyCubeGrid;
                 var targetGrid = MyEntities.GetEntityById(_mission.WeldTargetGridId) as MyCubeGrid;
                 if (droneGrid == null || targetGrid == null)
                 {
@@ -239,6 +295,7 @@ namespace ClientPlugin
                     return;
                 }
 
+                _inventoryCache.Remove(droneGrid.EntityId);
                 var nextBlock = FindNextWeldableBlock(droneGrid, targetGrid, out var missingDict, _mission.WeldSingleBlockPos);
                 if (nextBlock == null)
                 {
@@ -276,7 +333,9 @@ namespace ClientPlugin
                     Dbg($"[weld] Bloque actual fijado: {_mission.WeldSingleBlockPos.Value}");
                 }
 
+                _inventoryCache.Remove(droneGrid.EntityId);
                 var droneInv = GetInventoryAggregate(droneGrid);
+                var usableStock = GetWelderUsableStock(droneGrid);
                 var connectedConn = GetConstructBlocks(droneGrid).OfType<IMyShipConnector>()
                     .FirstOrDefault(c => c.Status == MyShipConnectorStatus.Connected);
                 var baseInv = connectedConn?.OtherConnector?.CubeGrid is MyCubeGrid baseGrid
@@ -285,23 +344,24 @@ namespace ClientPlugin
                 var shortage = new List<string>();
                 foreach (var kv in missingDict)
                 {
-                    double haveShip = droneInv.TryGetValue($"MyObjectBuilder_Component/{kv.Key}", out var entry) ? entry.TotalAmount : 0;
+                    double haveUsable = usableStock.TryGetValue(kv.Key, out double us) ? us : 0;
                     double haveBase = baseInv != null && baseInv.TryGetValue($"MyObjectBuilder_Component/{kv.Key}", out var bEntry) ? bEntry.TotalAmount : 0;
-                    if (haveShip < kv.Value)
+                    if (haveUsable < kv.Value)
                     {
                         if (haveBase >= kv.Value)
-                            shortage.Add($"{kv.Key} (ship: {haveShip:0}, base docked: {haveBase:0}, need {kv.Value}) -> TRANSFER from base");
+                            shortage.Add($"{kv.Key} (welder+cargo: {haveUsable:0}, base docked: {haveBase:0}, need {kv.Value}) -> TRANSFER from base");
                         else
-                            shortage.Add($"{kv.Key} (ship: {haveShip:0}, base: {haveBase:0}, need {kv.Value}) -> need PRODUCE");
+                            shortage.Add($"{kv.Key} (welder+cargo: {haveUsable:0}, base: {haveBase:0}, need {kv.Value}) -> need PRODUCE");
                     }
                 }
 
                 if (shortage.Count > 0)
                 {
+                    var batchMissing = ComputeBatchMissingForWeld(targetGrid, missingDict, maxBlocks: 12);
                     bool canRestockFromBase = missingDict.Any(kv =>
                     {
-                        double haveShip = droneInv.TryGetValue($"MyObjectBuilder_Component/{kv.Key}", out var entry) ? entry.TotalAmount : 0;
-                        if (haveShip >= kv.Value) return false;
+                        double haveUsable = usableStock.TryGetValue(kv.Key, out double us) ? us : 0;
+                        if (haveUsable >= kv.Value) return false;
                         double haveBase = baseInv != null && baseInv.TryGetValue($"MyObjectBuilder_Component/{kv.Key}", out var bEntry) ? bEntry.TotalAmount : 0;
                         return haveBase > 0;
                     });
@@ -309,17 +369,17 @@ namespace ClientPlugin
                     if (connectedConn != null && canRestockFromBase)
                     {
                         var baseG = connectedConn.OtherConnector.CubeGrid as MyCubeGrid;
-                        int moved = PullComponentsFromBaseToDrone(baseG, droneGrid, missingDict);
+                        // PullComponentsFromBaseToDrone respeta el límite de peso seguro (85% del empuje vertical)
+                        int moved = PullComponentsFromBaseToDrone(baseG, droneGrid, batchMissing);
                         if (moved == 0)
                         {
-                            // Si no cupieron porque hay otros componentes ocupando espacio, vaciar a la base y reintentar
-                            ExecuteTransferCargo(droneGrid, "to_base", "ALL", 1000);
-                            moved = PullComponentsFromBaseToDrone(baseG, droneGrid, missingDict);
+                            ExecuteTransferCargo(droneGrid, "to_base", "ALL", 999999);
+                            moved = PullComponentsFromBaseToDrone(baseG, droneGrid, batchMissing);
                         }
                         if (moved > 0)
                         {
                             _inventoryCache.Remove(droneGrid.EntityId);
-                            Dbg($"[weld-restock] Recargados {moved} tipos de componentes desde base acoplada.");
+                            Dbg($"[weld-restock] Recargados {moved} tipos de componentes por lote (sin sobrepeso) desde base acoplada.");
                             return;
                         }
                     }
@@ -337,12 +397,12 @@ namespace ClientPlugin
                     if (connectedConn == null)
                         autoSteps.Add($"{{\"action\":\"DOCK\",\"target\":\"{targetGrid.DisplayName}\"}}");
 
-                    foreach (var kv in missingDict)
+                    foreach (var kv in batchMissing)
                     {
-                        double haveShip = droneInv.TryGetValue($"MyObjectBuilder_Component/{kv.Key}", out var entry) ? entry.TotalAmount : 0;
-                        if (haveShip < kv.Value)
+                        double haveUsable = usableStock.TryGetValue(kv.Key, out double us) ? us : 0;
+                        if (haveUsable < kv.Value)
                         {
-                            int reqCount = Math.Max(kv.Value * 4, 40);
+                            int reqCount = Math.Max(kv.Value - (int)Math.Floor(haveUsable), 50);
                             autoSteps.Add($"{{\"action\":\"TRANSFER\",\"direction\":\"to_ship\",\"item\":\"{kv.Key}\",\"count\":{reqCount}}}");
                         }
                     }
@@ -359,40 +419,21 @@ namespace ClientPlugin
                     return;
                 }
 
+                if (_lastWeldInvLogPos != _mission.WeldSingleBlockPos || (DateTime.UtcNow - _lastWeldInvLogUtc).TotalSeconds > 5.0)
+                {
+                    _lastWeldInvLogPos = _mission.WeldSingleBlockPos;
+                    _lastWeldInvLogUtc = DateTime.UtcNow;
+                    string missTxt = missingDict.Count == 0
+                        ? "VACIO"
+                        : string.Join(", ", missingDict.Select(kv =>
+                        {
+                            double have = droneInv.TryGetValue($"MyObjectBuilder_Component/{kv.Key}", out var e) ? e.TotalAmount : 0;
+                            return $"{kv.Key}:need={kv.Value}/have={have:0}";
+                        }));
+                    Dbg($"[weld-inv] cell={_mission.WeldSingleBlockPos} [{missTxt}]");
+                }
                 var (blkPos, approachNormal) = nextBlock.Value;
-                var workPos = FindClearWorkPosition(droneGrid, targetGrid, blkPos, approachNormal, isWeld: true);
-
-                var gravWork = Sandbox.Game.GameSystems.MyGravityProviderSystem.CalculateNaturalGravityInPoint(workPos);
-                var upWork = gravWork.LengthSquared() > 0.01 ? -VRageMath.Vector3D.Normalize(gravWork) : droneGrid.WorldMatrix.Up;
-
-                bool targetChanged = _activeNativeFlight == null ||
-                                     _activeNativeFlight.Mode != "WELD" ||
-                                     !_activeNativeFlight.WorkBlockPos.HasValue ||
-                                     VRageMath.Vector3D.DistanceSquared(_activeNativeFlight.WorkBlockPos.Value, blkPos) > 0.1;
-
-                if (targetChanged)
-                {
-                    double moveDist = VRageMath.Vector3D.Distance(GetShipPos(droneGrid), workPos);
-                    if (moveDist > 4.0)
-                    {
-                        // Si el siguiente bloque está a >4 m, subir primero 4.5 m para pasar por encima de muros/bloques
-                        var hopPos = workPos + upWork * 4.5;
-                        var finalWp = new[] { new Sandbox.ModAPI.Ingame.MyWaypointInfo("Soldando", workPos) };
-                        SetNativeAiWaypoint(droneGrid, hopPos, "WeldHop", 10f, true, true, 0f, out _, customWaypoints: finalWp, flightModeTag: "WELD", targetGridId: targetGrid.EntityId);
-                    }
-                    else
-                    {
-                        SetNativeAiWaypoint(droneGrid, workPos, "Soldando", 8f, true, true, 0f, out _, flightModeTag: "WELD", targetGridId: targetGrid.EntityId);
-                    }
-                }
-
-                if (_activeNativeFlight != null)
-                {
-                    _activeNativeFlight.FinalTargetPos = workPos;
-                    _activeNativeFlight.WorkBlockPos = blkPos;
-                    _activeNativeFlight.WorkTargetGridId = targetGrid.EntityId;
-                    _activeNativeFlight.IsWeldWork = true;
-                }
+                RouteToWorkBlock(droneGrid, targetGrid, blkPos, approachNormal, isWeld: true);
             }
         }
 
@@ -402,6 +443,17 @@ namespace ClientPlugin
             VRageMath.Vector3D blkPos,
             VRageMath.Vector3D preferredNormal,
             bool isWeld)
+        {
+            return FindClearWorkPosition(droneGrid, targetGrid, blkPos, preferredNormal, isWeld, out _);
+        }
+
+        private static VRageMath.Vector3D FindClearWorkPosition(
+            MyCubeGrid droneGrid,
+            MyCubeGrid targetGrid,
+            VRageMath.Vector3D blkPos,
+            VRageMath.Vector3D preferredNormal,
+            bool isWeld,
+            out VRageMath.Vector3D chosenNormal)
         {
             double blockHalfSize = targetGrid.GridSizeEnum == VRage.Game.MyCubeSize.Large ? 1.25 : 0.25;
             var shipHalf = droneGrid.PositionComp.LocalAABB.HalfExtents;
@@ -448,10 +500,35 @@ namespace ClientPlugin
                     candidateDirs.Add(wDir);
             }
 
-            // Distancias de trabajo dentro del radio del soldador/amoladora (0.5m a 1.6m desde la cara del bloque)
-            double[] standoffs = { 0.5, 1.0, 1.5 };
+            // Distancias de trabajo dentro del radio del soldador/amoladora (1.2m a 2.5m desde la cara del bloque)
+            double[] standoffs = { 1.2, 1.8, 2.5 };
+            var planet = Sandbox.Game.Entities.MyGamePruningStructure.GetClosestPlanet(blkPos);
+            bool checkPlanetGround = planet != null && grav.LengthSquared() > 0.01;
 
-            // Comprueba en O(1) usando WorldToGridInteger si todo el volumen de la nave cabe libre de bloques
+            // Límite de cabeceo real según sustentación disponible (propulsores hacia planetUp vs peso)
+            double maxSinTilt = 0.62;
+            if (grav.LengthSquared() > 0.01)
+            {
+                double massKg = Math.Max(500.0, droneGrid.Physics?.Mass ?? 1000.0);
+                double maxUpThrust = 0.0;
+                foreach (var t in GetConstructBlocks(droneGrid).OfType<Sandbox.ModAPI.IMyThrust>().Where(t => t.IsFunctional && t.MaxEffectiveThrust > 1.0f))
+                {
+                    double align = VRageMath.Vector3D.Dot(t.WorldMatrix.Backward, planetUp);
+                    if (align > 0.0) maxUpThrust += t.MaxEffectiveThrust * align;
+                }
+                double weightN = massKg * grav.Length();
+                double minCos = VRageMath.MathHelper.Clamp((weightN * 1.15) / Math.Max(1.0, maxUpThrust), 0.78, 1.0);
+                maxSinTilt = Math.Sqrt(Math.Max(0.0, 1.0 - minCos * minCos));
+            }
+
+            // Recolectar todas las grillas cercanas para no chocar contra otras estructuras
+            var checkSphere = new VRageMath.BoundingSphereD(blkPos, Math.Max(20.0, shipHalf.Length() + toolForwardDist + 10.0));
+            var nearbyEntities = new List<VRage.Game.Entity.MyEntity>();
+            Sandbox.Game.Entities.MyGamePruningStructure.GetAllTopMostEntitiesInSphere(ref checkSphere, nearbyEntities);
+            var nearbyGrids = nearbyEntities.OfType<MyCubeGrid>().Where(g => g != droneGrid).ToList();
+            if (!nearbyGrids.Contains(targetGrid)) nearbyGrids.Add(targetGrid);
+
+            // Comprueba contra todas las grillas cercanas y el suelo planetario si el casco cabe libre
             bool IsHullClearAt(VRageMath.Vector3D candidateToolPos, VRageMath.Vector3D approachDir)
             {
                 // Cuando la herramienta está en candidateToolPos apuntando a -approachDir,
@@ -459,6 +536,18 @@ namespace ClientPlugin
                 VRageMath.Vector3D estShipCenter = candidateToolPos + approachDir * toolForwardDist;
 
                 VRageMath.Vector3D fwd = -approachDir;
+                if (grav.LengthSquared() > 0.01)
+                {
+                    double vertComp = VRageMath.Vector3D.Dot(fwd, planetUp);
+                    VRageMath.Vector3D horizComp = fwd - planetUp * vertComp;
+                    if (horizComp.LengthSquared() > 0.001)
+                    {
+                        horizComp.Normalize();
+                        double clampedVert = VRageMath.MathHelper.Clamp(vertComp, -maxSinTilt, maxSinTilt);
+                        double horizScale = Math.Sqrt(Math.Max(0.0, 1.0 - clampedVert * clampedVert));
+                        fwd = VRageMath.Vector3D.Normalize(horizComp * horizScale + planetUp * clampedVert);
+                    }
+                }
                 VRageMath.Vector3D right = VRageMath.Vector3D.Cross(fwd, planetUp);
                 if (right.LengthSquared() < 0.01) right = droneGrid.WorldMatrix.Right;
                 else right.Normalize();
@@ -481,22 +570,36 @@ namespace ClientPlugin
                                 + up    * (iy * hy)
                                 + fwd   * (iz * hz);
 
-                            VRageMath.Vector3I cell = targetGrid.WorldToGridInteger(sampleWorld);
-                            if (targetGrid.GetCubeBlock(cell) != null)
-                                return false;
+                            foreach (var ng in nearbyGrids)
+                            {
+                                VRageMath.Vector3I cell = ng.WorldToGridInteger(sampleWorld);
+                                if (ng.GetCubeBlock(cell) != null)
+                                    return false;
+                            }
+                            if (checkPlanetGround)
+                            {
+                                var probe = sampleWorld;
+                                var surf = planet.GetClosestSurfacePointGlobal(ref probe);
+                                if (VRageMath.Vector3D.Dot(sampleWorld - surf, planetUp) < 0.35)
+                                    return false;
+                            }
                         }
                     }
                 }
                 return true;
             }
 
+            chosenNormal = planetUp;
             foreach (double st in standoffs)
             {
                 foreach (var dir in candidateDirs)
                 {
                     var candidateToolPos = blkPos + dir * (blockHalfSize + st);
                     if (IsHullClearAt(candidateToolPos, dir))
+                    {
+                        chosenNormal = dir;
                         return candidateToolPos;
+                    }
                 }
             }
 
@@ -649,17 +752,91 @@ namespace ClientPlugin
             return grid.WorldMatrix.Translation;
         }
 
+        private static Dictionary<string, double> GetWelderUsableStock(MyCubeGrid droneGrid)
+        {
+            var stock = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+            if (droneGrid == null) return stock;
+            foreach (var b in GetConstructBlocks(droneGrid))
+            {
+                if (!b.HasInventory) continue;
+                bool isWelder = b is Sandbox.ModAPI.IMyShipWelder;
+                bool isCargo = b is Sandbox.ModAPI.IMyCargoContainer;
+                // Ignorar cabinas/asientos/personaje: el soldador no puede soldar desde el inventario del piloto.
+                if (!isWelder && !isCargo) continue;
+                for (int invIdx = 0; invIdx < b.InventoryCount; invIdx++)
+                {
+                    var inv = b.GetInventory(invIdx) as VRage.Game.ModAPI.IMyInventory;
+                    if (inv == null) continue;
+                    for (int i = 0; i < inv.ItemCount; i++)
+                    {
+                        var it = inv.GetItemAt(i);
+                        if (it == null) continue;
+                        string sub = it.Value.Type.SubtypeId;
+                        if (stock.TryGetValue(sub, out double cur))
+                            stock[sub] = cur + (double)it.Value.Amount;
+                        else
+                            stock[sub] = (double)it.Value.Amount;
+                    }
+                }
+            }
+            return stock;
+        }
+
+        private static Dictionary<string, int> ComputeBatchMissingForWeld(MyCubeGrid targetGrid, Dictionary<string, int> currentBlockMissing, int maxBlocks = 12)
+        {
+            var batch = new Dictionary<string, int>(currentBlockMissing, StringComparer.OrdinalIgnoreCase);
+            if (targetGrid == null) return batch;
+            int counted = 0;
+            var tmp = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (VRage.Game.ModAPI.IMySlimBlock slim in targetGrid.GetBlocks())
+            {
+                if (slim.IsFullIntegrity) continue;
+                tmp.Clear();
+                slim.GetMissingComponents(tmp);
+                foreach (var kv in tmp)
+                {
+                    if (batch.TryGetValue(kv.Key, out int cur))
+                        batch[kv.Key] = cur + kv.Value;
+                    else
+                        batch[kv.Key] = kv.Value;
+                }
+                if (++counted >= maxBlocks) break;
+            }
+            return batch;
+        }
+
         private static double GetCargoFillPct(MyCubeGrid grid)
         {
-            double total = 0, used = 0;
+            // Medir SOLO contenedores de carga y amoladoras (no diluir el promedio con cabinas, reactores, conectores u O2/H2 vacíos).
+            double cargoTotal = 0, cargoUsed = 0;
+            double maxSinglePct = 0;
             foreach (var b in grid.GetFatBlocks<MyCubeBlock>().Where(b => b.HasInventory))
             {
+                bool isCargo = b is Sandbox.ModAPI.IMyCargoContainer;
+                bool isGrinder = b is Sandbox.ModAPI.IMyShipGrinder;
+                if (!isCargo && !isGrinder) continue;
+
                 var inv = b.GetInventory(0);
-                if (inv == null) continue;
-                total += (double)inv.MaxVolume;
-                used  += (double)inv.CurrentVolume;
+                if (inv == null || (double)inv.MaxVolume <= 0.0) continue;
+
+                double bTotal = (double)inv.MaxVolume;
+                double bUsed = (double)inv.CurrentVolume;
+                double bPct = (bUsed / bTotal) * 100.0;
+
+                if (isCargo)
+                {
+                    cargoTotal += bTotal;
+                    cargoUsed += bUsed;
+                    if (bPct > maxSinglePct) maxSinglePct = bPct;
+                }
+                else if (isGrinder && bPct > maxSinglePct)
+                {
+                    maxSinglePct = bPct;
+                }
             }
-            return total > 0 ? (used / total) * 100.0 : 0.0;
+
+            double cargoAvgPct = cargoTotal > 0 ? (cargoUsed / cargoTotal) * 100.0 : 0.0;
+            return Math.Max(cargoAvgPct, maxSinglePct);
         }
 
        private (VRageMath.Vector3D pos, VRageMath.Vector3D normal)? FindNextGrindableBlock(

@@ -42,7 +42,35 @@ namespace ClientPlugin
         private bool _inferenceBusy;
         private bool _chatSubscribed;
         private bool _dumped;
-        private Sandbox.ModAPI.Ingame.IMyProgrammableBlock _lastPb;
+        private readonly Dictionary<long, Sandbox.ModAPI.Ingame.IMyProgrammableBlock> _pbByGrid = new();
+        private long _currentPbGridId;
+
+        private Sandbox.ModAPI.Ingame.IMyProgrammableBlock _lastPb
+        {
+            get
+            {
+                if (_currentPbGridId != 0 && _pbByGrid.TryGetValue(_currentPbGridId, out var cur))
+                    return cur;
+                foreach (var kv in _pbByGrid)
+                    return kv.Value;
+                return null;
+            }
+            set
+            {
+                if (value == null)
+                {
+                    if (_currentPbGridId != 0)
+                        _pbByGrid.Remove(_currentPbGridId);
+                    _currentPbGridId = 0;
+                }
+                else if (value.CubeGrid != null)
+                {
+                    long gid = value.CubeGrid.EntityId;
+                    _pbByGrid[gid] = value;
+                    _currentPbGridId = gid;
+                }
+            }
+        }
         private string _lastSentPayload, _lastSentGrid;
         private readonly Dictionary<string, string> _stateCache = new();
 

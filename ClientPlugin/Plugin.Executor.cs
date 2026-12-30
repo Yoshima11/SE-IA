@@ -230,6 +230,15 @@ namespace ClientPlugin
                 _mission.WeldTargetCode = "";
                 _mission.WeldSingleBlockPos = null;
                 _mission.NextWorkCheckUtc = DateTime.UtcNow;
+                // Evitar re-ejecutar WELD_STEP duplicados si ya se está soldando toda la estructura
+                if (_mission.PendingStepJsons.Count > 0)
+                {
+                    var keep = _mission.PendingStepJsons
+                        .Where(j => !j.Contains("\"WELD_STEP\""))
+                        .ToList();
+                    _mission.PendingStepJsons.Clear();
+                    foreach (var s in keep) _mission.PendingStepJsons.Enqueue(s);
+                }
             }
             _currentAutoMode = "WELD";
             ShowChat($"SeAI: Iniciando soldadura sobre '{bestGrid.DisplayName}'...");
@@ -997,9 +1006,10 @@ namespace ClientPlugin
                             float spd = float.TryParse(speedStr, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float sp) ? sp : 100f;
 
                             var navGrav = Sandbox.Game.GameSystems.MyGravityProviderSystem.CalculateNaturalGravityInPoint(targetPos);
-                            if (navGrav.LengthSquared() > 0.01)
+                            double navDistCheck = VRageMath.Vector3D.Distance(grid.PositionComp.WorldAABB.Center, targetPos);
+                            if (navGrav.LengthSquared() > 0.01 && navDistCheck > 120.0)
                             {
-                                // Al destino final solo darle 25 m de margen sobre el suelo, nunca la altitud de crucero
+                                // En vuelos largos dar 25 m de margen sobre el suelo; en vuelos locales respetar la altura exacta
                                 targetPos += (-VRageMath.Vector3D.Normalize(navGrav)) * 25.0;
                             }
                             string safeName = destName.Replace("|", " ").Replace(";", " ");
@@ -1133,11 +1143,29 @@ namespace ClientPlugin
                         VRageMath.Vector3D destFace = GetConnectorTipPosition(targetConn);
                         var dockGrav = Sandbox.Game.GameSystems.MyGravityProviderSystem.CalculateNaturalGravityInPoint(destFace);
                         VRageMath.Vector3D dockUp = dockGrav.LengthSquared() > 0.01 ? -VRageMath.Vector3D.Normalize(dockGrav) : up;
-                        VRageMath.Vector3D entryPos = destFace + (fwd * standoff) + (dockUp * 4.0);
+                        VRageMath.Vector3D entryPos = destFace + (fwd * standoff);
 
-                        // Ruta directa de 2 puntos: 1) Frente al conector (esquivando estructuras con LiDAR) -> 2) Boca del conector
-                        var dockWaypoints = new[] { new MyWaypointInfo(safeName, destFace) };
-                        if (!SetNativeAiWaypoint(grid, entryPos, "DockEntry", 25f, true, true, 0f, out string dockErr, customWaypoints: dockWaypoints, flightModeTag: "DOCK", targetGridId: tGridId))
+                        // Ruta local A* 3D hasta DockEntry (<= 120m) para esquivar cualquier bloque de la base -> boca del conector
+                        VRageMath.Vector3D firstDockPos = entryPos;
+                        string firstDockLabel = "DockEntry";
+                        float dockSpeed = 25f;
+                        var dockCustomWps = new List<MyWaypointInfo>();
+                        double entryDist = VRageMath.Vector3D.Distance(grid.PositionComp.WorldAABB.Center, entryPos);
+                        if (entryDist <= 120.0 && TryPlanLocalPath3D(grid, entryPos, "DockEntry", out var localDockWps, out string dockNavReason, maxGoalRadius: 3) && localDockWps != null && localDockWps.Count > 0)
+                        {
+                            firstDockPos = localDockWps[0].Coords;
+                            firstDockLabel = localDockWps[0].Name;
+                            for (int i = 1; i < localDockWps.Count; i++)
+                                dockCustomWps.Add(localDockWps[i]);
+                            dockSpeed = 8f;
+                            Dbg($"[LocalNav] DOCK A* 3D ({entryDist:0.0}m) -> {dockNavReason}");
+                        }
+                        else if (entryDist <= 120.0)
+                        {
+                            Dbg($"[LocalNav] DOCK fallback ({entryDist:0.0}m)");
+                        }
+                        dockCustomWps.Add(new MyWaypointInfo(safeName, destFace));
+                        if (!SetNativeAiWaypoint(grid, firstDockPos, firstDockLabel, dockSpeed, true, true, 0f, out string dockErr, customWaypoints: dockCustomWps, flightModeTag: "DOCK", targetGridId: tGridId))
                         {
                             AbortChainWithExplanation($"Acoplamiento con '{safeName}'", dockErr);
                             return localFeedback;
@@ -1727,6 +1755,25 @@ namespace ClientPlugin
 
         private void PollStateFromLastPb()
         {
+            if (_pbByGrid.Count == 0) return;
+            var ids = _pbByGrid.Keys.ToList();
+            for (int i = 0; i < ids.Count; i++)
+            {
+                long gid = ids[i];
+                if (!_pbByGrid.TryGetValue(gid, out var pb) || pb == null || pb.CubeGrid == null)
+                {
+                    _pbByGrid.Remove(gid);
+                    continue;
+                }
+                _currentPbGridId = gid;
+                _currentMissionGridId = gid;
+                _currentFlightGridId = gid;
+                PollStateFromSinglePb();
+            }
+        }
+
+        private void PollStateFromSinglePb()
+        {
             try
             {
                 if (_lastPb == null || _lastPb.CubeGrid == null) return;
@@ -2241,6 +2288,7 @@ namespace ClientPlugin
             {
                 if (slim.IsFullIntegrity) continue;
                 if (onlyAtGridPos.HasValue && slim.Position != onlyAtGridPos.Value) continue;
+                if (!onlyAtGridPos.HasValue && _skippedWorkBlocks.TryGetValue(slim.Position, out var skipUntilUtc) && DateTime.UtcNow < skipUntilUtc) continue;
 
                 var wPos = targetGrid.GridIntegerToWorld(slim.Position);
                 double distToWelder = VRageMath.Vector3D.Distance(welderCenter, wPos);

@@ -21,7 +21,23 @@ namespace ClientPlugin
         private readonly ConcurrentDictionary<string, long> _blockCodeToId = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, long> _blockNameToId = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, (long entityId, string name)> _trackableEntityMap = new(StringComparer.OrdinalIgnoreCase);
-        private string _currentAutoMode = "NONE";
+        private readonly Dictionary<long, string> _autoModeByGrid = new();
+        private string _currentAutoMode
+        {
+            get
+            {
+                long gid = _currentMissionGridId != 0 ? _currentMissionGridId : _currentFlightGridId;
+                return _autoModeByGrid.TryGetValue(gid, out var m) ? m : "NONE";
+            }
+            set
+            {
+                long gid = _currentMissionGridId != 0 ? _currentMissionGridId : _currentFlightGridId;
+                if (string.IsNullOrEmpty(value) || value == "NONE")
+                    _autoModeByGrid.Remove(gid);
+                else
+                    _autoModeByGrid[gid] = value;
+            }
+        }
 
         private static readonly string[] KnownTerminalProperties =
         {
