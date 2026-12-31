@@ -504,7 +504,7 @@ namespace ClientPlugin
             if (!nearbyGrids.Contains(targetGrid)) nearbyGrids.Add(targetGrid);
 
             double blockHalf = targetGrid.GridSizeEnum == VRage.Game.MyCubeSize.Large ? 1.25 : 0.25;
-            double hullMargin = 1.05;
+            double hullMargin = 0.85;
             Vector3D startFwd = ClampWorkForward(droneGrid.WorldMatrix.Forward, hasGrav, planetUp, maxSinTilt, droneGrid.WorldMatrix.Forward);
 
             var candidateDirs = new List<Vector3D> { preferredNormal };
@@ -519,16 +519,30 @@ namespace ClientPlugin
                     candidateDirs.Add(wd);
             }
 
+            var diagDirs = new List<Vector3D>();
+            Vector3D[] diagLocal = {
+                new Vector3D(1, 1, 0), new Vector3D(-1, 1, 0), new Vector3D(0, 1, 1), new Vector3D(0, 1, -1),
+                new Vector3D(1, 0, 1), new Vector3D(-1, 0, 1), new Vector3D(1, 0, -1), new Vector3D(-1, 0, -1)
+            };
+            foreach (var dl in diagLocal)
+            {
+                Vector3D wd = Vector3D.TransformNormal(dl, targetGrid.WorldMatrix);
+                wd.Normalize();
+                diagDirs.Add(wd);
+            }
+
             // Probar distancias dentro del alcance real de soldador/amoladora
             // Fase 1 (A*): apuntar SIEMPRE a una zona de staging holgada frente a la cara libre (evita astar_no_path)
-            double[] standoffs = { 3.5, 4.5, 5.5, 2.5 };
+            double[] standoffsStrict = { 3.5, 4.5, 5.5, 2.5 };
+            double[] standoffsTight  = { 3.5, 4.5, 5.5, 2.5, 6.0 };
             var goalCandidates = new List<(Vector3I cell, Vector3D center, Vector3D dir, double score)>();
+            int losRej = 0, clrRej = 0;
 
-            void CollectGoalCandidates(bool honorAvoid)
+            void CollectGoalCandidates(bool honorAvoid, List<Vector3D> dirs, double[] stList, double margin)
             {
-                foreach (double st in standoffs)
+                foreach (double st in stList)
                 {
-                    foreach (var dir in candidateDirs)
+                    foreach (var dir in dirs)
                     {
                         if (honorAvoid && _avoidFaceNormal.HasValue && Vector3D.Dot(dir, _avoidFaceNormal.Value) > 0.85)
                             continue;
@@ -542,22 +556,50 @@ namespace ClientPlugin
                         Vector3D toolOffsetWorld = right * toolOffsetLocal.X + up * toolOffsetLocal.Y + wantFwd * toolOffsetLocal.Z;
                         Vector3D estCenter = desiredToolPos - toolOffsetWorld;
 
-                        if (!IsShipShapeClear(droneGrid, shape, cams, estCenter, wantFwd, planetUp, hullMargin,
-                                nearbyGrids, planet, useOpenSkyGround, checkVoxels, droneGrid.WorldMatrix.Right))
+                        // Verificar línea de vista despejada entre la punta de la herramienta y el bloque objetivo (no soldar/amolar a través de una pared)
+                        Vector3I tgtCell = targetGrid.WorldToGridInteger(blkPos);
+                        double losDist = Vector3D.Distance(desiredToolPos, blkPos);
+                        int losSteps = Math.Max(2, (int)Math.Ceiling(losDist / (targetGrid.GridSize * 0.5)));
+                        bool losBlocked = false;
+                        for (int s = 1; s < losSteps; s++)
+                        {
+                            Vector3D pt = Vector3D.Lerp(desiredToolPos, blkPos, (double)s / losSteps);
+                            var sc = targetGrid.WorldToGridInteger(pt);
+                            if (sc == tgtCell) continue;
+                            if (targetGrid.GetCubeBlock(sc) != null) { losBlocked = true; break; }
+                        }
+                        if (losBlocked)
+                        {
+                            losRej++;
                             continue;
+                        }
+
+                        if (!IsShipShapeClear(droneGrid, shape, cams, estCenter, wantFwd, planetUp, margin,
+                                nearbyGrids, planet, useOpenSkyGround, checkVoxels, droneGrid.WorldMatrix.Right))
+                        {
+                            clrRej++;
+                            continue;
+                        }
 
                         goalCandidates.Add((WorldToCell(estCenter), estCenter, dir, Vector3D.Distance(startCenter, estCenter) + st * 1.5));
                     }
                 }
             }
 
-            CollectGoalCandidates(honorAvoid: true);
+            CollectGoalCandidates(honorAvoid: true, candidateDirs, standoffsStrict, hullMargin);
             if (goalCandidates.Count == 0 && _avoidFaceNormal.HasValue)
-                CollectGoalCandidates(honorAvoid: false);
+                CollectGoalCandidates(honorAvoid: false, candidateDirs, standoffsStrict, hullMargin);
+            if (goalCandidates.Count == 0)
+            {
+                double tightMargin = 0.50;
+                CollectGoalCandidates(honorAvoid: false, candidateDirs, standoffsTight, tightMargin);
+                if (goalCandidates.Count == 0)
+                    CollectGoalCandidates(honorAvoid: false, diagDirs, standoffsTight, tightMargin);
+            }
 
             if (goalCandidates.Count == 0)
             {
-                reason = $"no_clear_goal_pose(env={envTag}, pts={shape.SurfaceLocalPts.Count})";
+                reason = $"no_clear_goal_pose(env={envTag}, pts={shape.SurfaceLocalPts.Count}, los={losRej}, clr={clrRej})";
                 return false;
             }
 
@@ -750,8 +792,9 @@ namespace ClientPlugin
             double spd = desiredVel.Length();
             Vector3D moveDir = desiredVel / spd;
             double actualSpd = droneGrid.Physics != null ? droneGrid.Physics.LinearVelocity.Length() : 0.0;
-            double lookAhead = MathHelper.Clamp(0.85 + Math.Min(actualSpd, spd) * 0.18, 0.85, 1.35);
-            Vector3D probeCenter = shipCenter + moveDir * lookAhead;
+            double refGuardSpd = Math.Max(actualSpd, Math.Min(spd, 12.0));
+            double lookAhead = MathHelper.Clamp(1.0 + refGuardSpd * 0.45 + (refGuardSpd * refGuardSpd) / 8.0, 1.2, 12.0);
+            double[] probeFracs = lookAhead > 3.0 ? new[] { 0.35, 0.70, 1.00 } : new[] { 0.55, 1.00 };
 
             var shape = GetOrBuildShipShape(droneGrid);
             var wm = droneGrid.WorldMatrix;
@@ -760,49 +803,53 @@ namespace ClientPlugin
             Vector3D fwd = wm.Forward;
             Vector3D? workBlkPos = flightState.WorkBlockPos;
 
-            for (int i = 0; i < shape.SurfaceLocalPts.Count; i++)
+            for (int pf = 0; pf < probeFracs.Length; pf++)
             {
-                var loc = shape.SurfaceLocalPts[i];
-                Vector3D samplePt = probeCenter + right * loc.X + up * loc.Y + fwd * loc.Z;
-
-                for (int g = 0; g < guardState.GuardNearbyGrids.Count; g++)
+                Vector3D probeCenter = shipCenter + moveDir * (lookAhead * probeFracs[pf]);
+                for (int i = 0; i < shape.SurfaceLocalPts.Count; i++)
                 {
-                    var ng = guardState.GuardNearbyGrids[g];
-                    if (ng == null || ng.Closed) continue;
-                    var cell = ng.WorldToGridInteger(samplePt);
-                    if (ng.GetCubeBlock(cell) == null) continue;
+                    var loc = shape.SurfaceLocalPts[i];
+                    Vector3D samplePt = probeCenter + right * loc.X + up * loc.Y + fwd * loc.Z;
 
-                    // Si el punto ya estaba rozando el bloque, solo frenar si el movimiento lo ACERCA todavía más.
-                    // Si se mueve hacia atrás, arriba o en paralelo (escapando), permitirle salir.
-                    Vector3D basePt = shipCenter + right * loc.X + up * loc.Y + fwd * loc.Z;
-                    Vector3D blockWorld = ng.GridIntegerToWorld(cell);
-                    if (Vector3D.DistanceSquared(samplePt, blockWorld) >= Vector3D.DistanceSquared(basePt, blockWorld))
-                        continue;
-
-                    // Permitir acercarse únicamente al bloque objetivo (soldador/amoladora) o a la boca del conector destino (DOCK)
-                    if (workBlkPos.HasValue && ng.EntityId == flightState.WorkTargetGridId)
+                    for (int g = 0; g < guardState.GuardNearbyGrids.Count; g++)
                     {
-                        Vector3D hitBlkWorld = ng.GridIntegerToWorld(cell);
-                        double ignoreR = ng.GridSizeEnum == VRage.Game.MyCubeSize.Large ? 2.1 : 0.7;
-                        if (Vector3D.Distance(hitBlkWorld, workBlkPos.Value) <= ignoreR)
+                        var ng = guardState.GuardNearbyGrids[g];
+                        if (ng == null || ng.Closed) continue;
+                        var cell = ng.WorldToGridInteger(samplePt);
+                        if (ng.GetCubeBlock(cell) == null) continue;
+
+                        // Si el punto ya estaba rozando el bloque, solo frenar si el movimiento lo ACERCA todavía más.
+                        // Si se mueve hacia atrás, arriba o en paralelo (escapando), permitirle salir.
+                        Vector3D basePt = shipCenter + right * loc.X + up * loc.Y + fwd * loc.Z;
+                        Vector3D blockWorld = ng.GridIntegerToWorld(cell);
+                        if (Vector3D.DistanceSquared(samplePt, blockWorld) >= Vector3D.DistanceSquared(basePt, blockWorld))
                             continue;
-                    }
-                    if (mode == "DOCK" && flightState.AuthorizedContactPos.HasValue)
-                    {
-                        Vector3D hitBlkWorld = ng.GridIntegerToWorld(cell);
-                        double authR = Math.Max(3.0, flightState.AuthorizedContactRadius + 1.5);
-                        if (Vector3D.Distance(hitBlkWorld, flightState.AuthorizedContactPos.Value) <= authR)
-                            continue;
-                    }
 
-                    // Recortar solo la componente de velocidad hacia el bloque (permite retroceder o esquivar de costado)
-                    if ((now - guardState.LastGuardLogUtc).TotalSeconds > 1.0)
-                    {
-                        guardState.LastGuardLogUtc = now;
-                        Dbg($"[BlockGuard] Freno en {mode} contra '{ng.DisplayName}' cell={cell} spd={spd:0.00}m/s");
+                        // Permitir acercarse únicamente al bloque objetivo (soldador/amoladora) o a la boca del conector destino (DOCK)
+                        if (workBlkPos.HasValue && ng.EntityId == flightState.WorkTargetGridId)
+                        {
+                            Vector3D hitBlkWorld = ng.GridIntegerToWorld(cell);
+                            double ignoreR = ng.GridSizeEnum == VRage.Game.MyCubeSize.Large ? 2.1 : 0.7;
+                            if (Vector3D.Distance(hitBlkWorld, workBlkPos.Value) <= ignoreR)
+                                continue;
+                        }
+                        if (mode == "DOCK" && flightState.AuthorizedContactPos.HasValue)
+                        {
+                            Vector3D hitBlkWorld = ng.GridIntegerToWorld(cell);
+                            double authR = Math.Max(3.0, flightState.AuthorizedContactRadius + 1.5);
+                            if (Vector3D.Distance(hitBlkWorld, flightState.AuthorizedContactPos.Value) <= authR)
+                                continue;
+                        }
+
+                        // Recortar solo la componente de velocidad hacia el bloque (permite retroceder o esquivar de costado)
+                        if ((now - guardState.LastGuardLogUtc).TotalSeconds > 1.0)
+                        {
+                            guardState.LastGuardLogUtc = now;
+                            Dbg($"[BlockGuard] Freno en {mode} contra '{ng.DisplayName}' cell={cell} spd={spd:0.00}m/s");
+                        }
+                        double closing = Vector3D.Dot(desiredVel, moveDir);
+                        return closing > 0.0 ? desiredVel - moveDir * closing : desiredVel;
                     }
-                    double closing = Vector3D.Dot(desiredVel, moveDir);
-                    return closing > 0.0 ? desiredVel - moveDir * closing : desiredVel;
                 }
             }
 
@@ -1106,7 +1153,8 @@ namespace ClientPlugin
                             double noProgSec = (nowUtc - _progressSinceUtc).TotalSeconds;
                             if ((int)(noProgSec * 10) % 20 == 0)
                                 Dbg($"[worknav-dbg] {modeTag} cell={activeCell} dist={distToBlk:0.0}m spd={shipSpd:0.00}m/s int={curInt:0.0} dt={noProgSec:0.0}s wp={_activeNativeFlight?.RouteIndex ?? -1}/{_activeNativeFlight?.RouteQueue?.Count ?? 0}");
-                            if ((distToBlk <= 8.5 && shipSpd < 0.35 && noProgSec > 4.0) || noProgSec > 12.0)
+                            bool inTransit = distToBlk > 8.5 && shipSpd >= 0.35;
+                            if ((distToBlk <= 8.5 && shipSpd < 0.35 && noProgSec > 4.0) || (!inTransit && noProgSec > 8.0) || noProgSec > 40.0)
                             {
                                 _progressRetries++;
                                 if (_progressRetries == 1 && _activeNativeFlight?.WorkInsertDir != null)

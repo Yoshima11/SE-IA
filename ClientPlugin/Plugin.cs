@@ -143,7 +143,11 @@ namespace ClientPlugin
         public void Update()
         {
             if (!_ready) return;
-            if (MyAPIGateway.Session == null) return;
+            if (MyAPIGateway.Session == null)
+            {
+                if (_activeFlights.Count > 0 || _missionsByGrid.Count > 0) StopAllActiveAi();
+                return;
+            }
             if (MyAPIGateway.Input == null) return;
             if (MyAPIGateway.Session.Player == null) return;
 
@@ -239,6 +243,12 @@ namespace ClientPlugin
                     }
 
                     var (_, grid) = FindTarget(plan.targetGrid);
+                    if (grid != null)
+                    {
+                        _currentMissionGridId = grid.EntityId;
+                        _currentFlightGridId = grid.EntityId;
+                        _currentPbGridId = grid.EntityId;
+                    }
                     if (grid == null)
                     {
                         AbortMission("No encontré ninguna grilla activa en rango, capitán.");
@@ -363,8 +373,30 @@ namespace ClientPlugin
             catch (Exception ex) { Dbg("ERROR DumpGridsAndPbs: " + ex); }
         }
 
+        private void StopAllActiveAi()
+        {
+            var gids = new HashSet<long>(_activeFlights.Keys);
+            foreach (var gid in _missionsByGrid.Keys) gids.Add(gid);
+            foreach (var gid in gids)
+            {
+                try
+                {
+                    var grid = Sandbox.Game.Entities.MyEntities.GetEntityById(gid) as Sandbox.Game.Entities.MyCubeGrid;
+                    if (grid != null) StopNativeAi(grid);
+                }
+                catch { }
+            }
+            _activeFlights.Clear();
+            _missionsByGrid.Clear();
+            _autoModeByGrid.Clear();
+            _activeSequences.Clear();
+            _currentFlightGridId = 0;
+            _currentMissionGridId = 0;
+        }
+
         public void Dispose()
         {
+            StopAllActiveAi();
             if (_chatSubscribed) { try { MyAPIGateway.Utilities.MessageEntered -= OnMessageEntered; } catch { } _chatSubscribed = false; }
             DisposeInference();
             Dbg("Plugin desechado");

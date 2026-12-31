@@ -178,7 +178,7 @@ namespace ClientPlugin
                     _mission.NextWorkCheckUtc = DateTime.UtcNow;
                 }
                 _currentAutoMode = "WELD";
-                ShowChat($"SeAI: Soldando {specificTarget.Code} ({specificTarget.BlockLabel}) en '{targetGrid.DisplayName}'...");
+                ShowChat($"Soldando {specificTarget.Code} ({specificTarget.BlockLabel}) en '{targetGrid.DisplayName}'.");
                 return $"OK|Soldando {specificTarget.Code} ({specificTarget.BlockLabel}) en '{targetGrid.DisplayName}'";
             }
 
@@ -241,7 +241,7 @@ namespace ClientPlugin
                 }
             }
             _currentAutoMode = "WELD";
-            ShowChat($"SeAI: Iniciando soldadura sobre '{bestGrid.DisplayName}'...");
+            ShowChat($"Soldando '{bestGrid.DisplayName}'.");
             return $"OK|Soldando '{bestGrid.DisplayName}'";
         }
 
@@ -295,7 +295,7 @@ namespace ClientPlugin
                 _mission.NextWorkCheckUtc = DateTime.UtcNow;
             }
             _currentAutoMode = "GRIND";
-            ShowChat($"SeAI: Iniciando molienda sobre '{bestGrid.DisplayName}'...");
+            ShowChat($"Amolando '{bestGrid.DisplayName}'.");
             return $"OK|Moliendo '{bestGrid.DisplayName}'";
         }
 
@@ -711,6 +711,12 @@ namespace ClientPlugin
 
         private void OnNativeFlightCompleted(MyCubeGrid grid, string completionMsg)
         {
+            if (grid != null)
+            {
+                _currentFlightGridId = grid.EntityId;
+                _currentMissionGridId = grid.EntityId;
+                _currentPbGridId = grid.EntityId;
+            }
             Dbg("[NativeAI] Completado: " + completionMsg);
             _currentAutoMode = "NONE";
 
@@ -734,7 +740,7 @@ namespace ClientPlugin
                 if (_mission != null && !_mission.WaitingForWeld && !_mission.WaitingForGrind && _mission.PendingStepJsons.Count == 0)
                 {
                     AbortMission();
-                    ShowChat($"Afirmativo, capitán. {completionMsg}");
+                    ShowChat(completionMsg);
                 }
                 else if (_mission != null && _mission.PendingStepJsons.Count > 0)
                 {
@@ -747,7 +753,7 @@ namespace ClientPlugin
             }
             else
             {
-                ShowChat($"Afirmativo, capitán. {completionMsg}");
+                ShowChat(completionMsg);
             }
         }
 
@@ -980,11 +986,20 @@ namespace ClientPlugin
                         string orderLow = RemoveAccents((_lastOrderText ?? "").ToLowerInvariant());
                         bool userAskedDistance = orderLow.Contains("metros") || orderLow.Contains(" m ") || orderLow.Contains("distancia");
 
+                        double navTargetRad = 45.0;
                         if (userAskedDistance && double.TryParse(distStr, System.Globalization.NumberStyles.Float,
                             System.Globalization.CultureInfo.InvariantCulture, out double parsedDist) && parsedDist > 0)
+                        {
                             standoff = Math.Min(parsedDist, 250.0);
+                        }
                         else if (matchedWp != null && matchedWp.Type == "Grid")
-                            standoff = 45.0;
+                        {
+                            var (_, navTargetGrid) = FindTarget(destName, silent: true);
+                            if (navTargetGrid != null)
+                                navTargetRad = navTargetGrid.PositionComp.LocalAABB.HalfExtents.Length();
+                            double shipRad = grid != null ? grid.PositionComp.LocalAABB.HalfExtents.Length() : 10.0;
+                            standoff = Math.Max(75.0, navTargetRad + shipRad + 35.0);
+                        }
 
                         if (double.TryParse(xStr, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double tx) &&
                             double.TryParse(yStr, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double ty) &&
@@ -1009,8 +1024,11 @@ namespace ClientPlugin
                             double navDistCheck = VRageMath.Vector3D.Distance(grid.PositionComp.WorldAABB.Center, targetPos);
                             if (navGrav.LengthSquared() > 0.01 && navDistCheck > 120.0)
                             {
-                                // En vuelos largos dar 25 m de margen sobre el suelo; en vuelos locales respetar la altura exacta
-                                targetPos += (-VRageMath.Vector3D.Normalize(navGrav)) * 25.0;
+                                // En vuelos largos hacia una grilla dar margen vertical real sobre sus torres/transportadores
+                                double arrivalHeight = (matchedWp != null && matchedWp.Type == "Grid")
+                                    ? Math.Max(45.0, navTargetRad * 0.65)
+                                    : 25.0;
+                                targetPos += (-VRageMath.Vector3D.Normalize(navGrav)) * arrivalHeight;
                             }
                             string safeName = destName.Replace("|", " ").Replace(";", " ");
                             if (!SetNativeAiWaypoint(grid, targetPos, safeName, spd, true, false, cruiseAlt, out string aiErr, flightModeTag: "NAVIGATE"))
@@ -1138,7 +1156,7 @@ namespace ClientPlugin
 
                         var shipHalf = grid.PositionComp.LocalAABB.HalfExtents;
                         double shipRadius = Math.Max(shipHalf.X, Math.Max(shipHalf.Y, shipHalf.Z));
-                        double standoff = shipRadius + 6.0;
+                        double standoff = Math.Max(shipRadius + 6.0, shipRadius * 1.4 + 4.0);
 
                         VRageMath.Vector3D destFace = GetConnectorTipPosition(targetConn);
                         var dockGrav = Sandbox.Game.GameSystems.MyGravityProviderSystem.CalculateNaturalGravityInPoint(destFace);
@@ -1148,7 +1166,7 @@ namespace ClientPlugin
                         // Ruta local A* 3D hasta DockEntry (<= 120m) para esquivar cualquier bloque de la base -> boca del conector
                         VRageMath.Vector3D firstDockPos = entryPos;
                         string firstDockLabel = "DockEntry";
-                        float dockSpeed = 25f;
+                        float dockSpeed = 6f;
                         var dockCustomWps = new List<MyWaypointInfo>();
                         double entryDist = VRageMath.Vector3D.Distance(grid.PositionComp.WorldAABB.Center, entryPos);
                         if (entryDist <= 120.0 && TryPlanLocalPath3D(grid, entryPos, "DockEntry", out var localDockWps, out string dockNavReason, maxGoalRadius: 3) && localDockWps != null && localDockWps.Count > 0)
@@ -1157,7 +1175,7 @@ namespace ClientPlugin
                             firstDockLabel = localDockWps[0].Name;
                             for (int i = 1; i < localDockWps.Count; i++)
                                 dockCustomWps.Add(localDockWps[i]);
-                            dockSpeed = 8f;
+                            dockSpeed = 3.5f;
                             Dbg($"[LocalNav] DOCK A* 3D ({entryDist:0.0}m) -> {dockNavReason}");
                         }
                         else if (entryDist <= 120.0)
@@ -1616,6 +1634,84 @@ namespace ClientPlugin
             // Respetar el count que pide el LLM. Si es 0 o negativo, usar 100 por defecto.
             int effectiveCount = count > 0 ? count : 100;
             var needed = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase) { [itemSubtype] = effectiveCount };
+
+            // En misiones de soldadura (carga base -> nave), ampliar el pedido al déficit
+            // agregado de los bloques sin terminar hasta el tope del 85% de sustentación.
+            if (direction != "to_base" && !string.Equals(itemSubtype, "ALL", StringComparison.OrdinalIgnoreCase))
+            {
+                MyCubeGrid batchTargetGrid = null;
+                if (_mission != null && _mission.WeldTargetGridId != 0)
+                    batchTargetGrid = MyEntities.GetEntityById(_mission.WeldTargetGridId) as MyCubeGrid;
+                bool hasPendingWeld = _mission != null && _mission.PendingStepJsons.Any(j => j != null && j.IndexOf("WELD_STEP", StringComparison.OrdinalIgnoreCase) >= 0);
+                if (batchTargetGrid == null && hasPendingWeld)
+                {
+                    foreach (var stepJson in _mission.PendingStepJsons)
+                    {
+                        if (stepJson == null || stepJson.IndexOf("WELD_STEP", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                        string wTgt = (Extract(stepJson, "target") ?? "").Trim();
+                        int dIdx = wTgt.IndexOf(" - ", StringComparison.Ordinal);
+                        if (dIdx > 0 && !_weldTargetMap.ContainsKey(wTgt)) wTgt = wTgt.Substring(0, dIdx).Trim();
+                        if (!string.IsNullOrEmpty(wTgt) && _weldTargetMap.TryGetValue(wTgt, out var wInfo))
+                        {
+                            batchTargetGrid = MyEntities.GetEntityById(wInfo.GridId) as MyCubeGrid;
+                            if (batchTargetGrid != null) break;
+                        }
+                    }
+                    if (batchTargetGrid == null && otherGrid.GetBlocks().Any(b => !b.IsFullIntegrity))
+                        batchTargetGrid = otherGrid;
+                }
+
+                if (batchTargetGrid != null)
+                {
+                    var batchMissing = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                    var tmpMiss = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                    int unfinishedBlocks = 0;
+                    foreach (var slim in batchTargetGrid.GetBlocks())
+                    {
+                        if (slim.IsFullIntegrity) continue;
+                        tmpMiss.Clear();
+                        slim.GetMissingComponents(tmpMiss);
+                        if (tmpMiss.Count == 0) continue;
+                        unfinishedBlocks++;
+                        foreach (var mkv in tmpMiss)
+                        {
+                            if (batchMissing.TryGetValue(mkv.Key, out int curNeed))
+                                batchMissing[mkv.Key] = curNeed + mkv.Value;
+                            else
+                                batchMissing[mkv.Key] = mkv.Value;
+                        }
+                    }
+
+                    if (batchMissing.Count > 0)
+                    {
+                        var shipInv = GetInventoryAggregate(droneGrid);
+                        int addedTypes = 0;
+                        int origReq = effectiveCount;
+                        foreach (var mkv in batchMissing)
+                        {
+                            double onShip = shipInv.TryGetValue($"MyObjectBuilder_Component/{mkv.Key}", out var en) ? en.TotalAmount : 0;
+                            int deficit = mkv.Value - (int)Math.Floor(onShip);
+                            if (deficit <= 0) continue;
+                            if (needed.TryGetValue(mkv.Key, out int existing))
+                            {
+                                if (deficit > existing)
+                                {
+                                    needed[mkv.Key] = deficit;
+                                    if (string.Equals(mkv.Key, itemSubtype, StringComparison.OrdinalIgnoreCase))
+                                        effectiveCount = deficit;
+                                }
+                            }
+                            else
+                            {
+                                needed[mkv.Key] = deficit;
+                                addedTypes++;
+                            }
+                        }
+                        Dbg($"[transfer] Lote soldadura '{batchTargetGrid.DisplayName}' ({unfinishedBlocks} bloques): {itemSubtype} {origReq}->{effectiveCount}, +{addedTypes} tipos extra (tope 85% sustentación).");
+                    }
+                }
+            }
+
             int movedTypes = PullComponentsFromBaseToDrone(srcGrid, dstGrid, needed);
 
             _inventoryCache.Remove(droneGrid.EntityId);
@@ -2185,7 +2281,7 @@ namespace ClientPlugin
             return false;
         }
 
-        private static (string name, long targetGridId, VRageMath.Vector3D pos, VRageMath.Vector3D fwd, VRageMath.Vector3D up)?
+        private (string name, long targetGridId, VRageMath.Vector3D pos, VRageMath.Vector3D fwd, VRageMath.Vector3D up)?
             FindNearestDockableConnector(MyCubeGrid myGrid, string query, double maxRange = 1500.0)
         {
             var myPos = myGrid.WorldMatrix.Translation;
@@ -2193,8 +2289,12 @@ namespace ClientPlugin
             if (q == "0" || q == "auto" || q == "conector" || q == "connector") q = "";
 
             var myBlocks = GetConstructBlocks(myGrid).ToList();
-            var myConns = myBlocks.OfType<IMyShipConnector>().Where(c => c.IsFunctional).ToList();
+            var myConns = myBlocks.OfType<Sandbox.ModAPI.IMyShipConnector>()
+                .Where(c => c.IsFunctional && c.Status != MyShipConnectorStatus.Connected)
+                .ToList();
             if (myConns.Count == 0) return null;
+            bool shipHasSmallConn = myConns.Any(IsSmallConnector);
+            bool shipHasStdConn = myConns.Any(c => !IsSmallConnector(c));
 
             if (!string.IsNullOrEmpty(q) && myConns.Any(c => NormalizeForMatch(c.CustomName ?? "").Contains(q)))
                 q = "";
@@ -2233,8 +2333,13 @@ namespace ClientPlugin
                 string gridNorm = NormalizeForMatch(otherGrid.DisplayName);
                 foreach (var b in otherGrid.GetFatBlocks<MyCubeBlock>())
                 {
-                    if (!(b is IMyShipConnector conn) || !conn.IsWorking) continue;
+                    if (!(b is Sandbox.ModAPI.IMyShipConnector conn) || !conn.IsWorking) continue;
                     if (conn.Status == MyShipConnectorStatus.Connected) continue;
+                    if (conn.Status == MyShipConnectorStatus.Connectable &&
+                        conn.OtherConnector != null &&
+                        conn.OtherConnector.CubeGrid?.EntityId != myGrid.EntityId) continue;
+                    if (_activeFlights.Values.Any(f => f.GridId != myGrid.EntityId && f.Mode == "DOCK" && f.TargetConnectorId == conn.EntityId)) continue;
+                    if (IsSmallConnector(conn) ? !shipHasSmallConn : !shipHasStdConn) continue;
 
                     var rel = b.GetUserRelationToOwner(playerId);
                     if (rel == VRage.Game.MyRelationsBetweenPlayerAndBlock.Enemies) continue;
@@ -2546,21 +2651,25 @@ namespace ClientPlugin
                 string wNorm = NormalizeForMatch($"{w.Name} {w.GridName}");
                 int score = 0;
 
-                if (NormalizeForMatch(w.Name) == qNorm) score += 180;
-                else if (wNorm.Contains(qNorm)) score += 100;
+                bool exactName = NormalizeForMatch(w.Name) == qNorm;
+                if (exactName) score += 1000;
+                else if (wNorm.Contains(qNorm)) score += 250;
 
+                int matchedTokens = 0;
                 foreach (var tok in qTokens)
                 {
-                    if (wNorm.Contains(tok)) score += 45;
-                    else if (Levenshtein(tok, NormalizeForMatch(w.Name)) <= 2) score += 25;
+                    if (wNorm.Contains(tok)) { score += 45; matchedTokens++; }
+                    else if (Levenshtein(tok, NormalizeForMatch(w.Name)) <= 2) { score += 25; matchedTokens++; }
                 }
 
-                if (score == 0) continue; // Nunca elegir un punto cuyo nombre no tenga relación
+                // Rechazar coincidencias parciales débiles (ej. solo compartir la palabra "señal")
+                if (score == 0 || (!exactName && qTokens.Count >= 2 && matchedTokens < qTokens.Count && !wNorm.Contains(qNorm)))
+                    continue;
 
-                // Priorizar fuertemente objetivos cercanos si empatan en nombre
+                // La distancia solo desempata entre nombres con la misma calidad de coincidencia
                 double dist = VRageMath.Vector3D.Distance(shipOrigin, w.Coords);
-                if (dist < 1000.0) score += 120;
-                else if (dist < 3000.0) score += 50;
+                if (dist < 1000.0) score += 20;
+                else if (dist < 3000.0) score += 10;
 
                 string rel = w.Relation ?? "Unknown";
                 if (rel == "Ally") score += 25;
@@ -2574,10 +2683,12 @@ namespace ClientPlugin
                 }
             }
 
-            if (best != null)
+            if (best != null && bestScore >= 60)
+            {
                 Dbg($"[NAV] waypoint '{best.Name}' ({best.Type}, dist={VRageMath.Vector3D.Distance(shipOrigin, best.Coords):0}m, score={bestScore})");
-
-            return bestScore >= 60 ? best : null;
+                return best;
+            }
+            return null;
         }
     }
 }

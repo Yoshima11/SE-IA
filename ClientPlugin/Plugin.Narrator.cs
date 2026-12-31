@@ -125,18 +125,10 @@ namespace ClientPlugin
 
         private string NarrateExecution(string order, string rawResults, string shipSummary)
         {
-            var sb = new StringBuilder();
-            if (!string.IsNullOrEmpty(shipSummary))
-                sb.AppendLine($"Estado actual de la nave: {shipSummary}");
-            sb.AppendLine($"Orden del capitán: {order}");
-            sb.AppendLine($"Resultado técnico del sistema: {rawResults}");
-            sb.Append("Respuesta hablada al capitán:");
-
-            string reply = CleanNarratorOutput(GenerateConversational(NarratorSystemPrompt, sb.ToString(), maxNewTokens: 100));
-            if (string.IsNullOrWhiteSpace(reply) || reply.StartsWith("Error:", StringComparison.OrdinalIgnoreCase))
-                return $"Afirmativo, capitán. {rawResults.Replace("Completado: ", "").Replace(" | Errores: ", ". Atención: ")}.";
-
-            return reply;
+            string clean = (rawResults ?? "").Trim();
+            if (clean.Length == 0)
+                return "Sin resultado reportado.";
+            return clean.Replace("Completado: ", "").Replace(" | Errores: ", " | Error: ");
         }
 
         private string ChatWithAi(string userMessage, string shipSummary)

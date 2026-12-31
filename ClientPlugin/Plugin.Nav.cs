@@ -62,7 +62,6 @@ namespace ClientPlugin
                     {
                         if (g == null || string.IsNullOrEmpty(g.Name)) continue;
                         double d = VRageMath.Vector3D.Distance(shipPos, g.Coords);
-                        if (d > 50000) continue;
                         result.Add(new NavWaypoint
                         {
                             Name = g.Name,

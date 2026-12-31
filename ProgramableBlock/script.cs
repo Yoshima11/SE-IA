@@ -5,6 +5,7 @@ private readonly System.Globalization.CultureInfo _inv = System.Globalization.Cu
 public Program()
 {
     Runtime.UpdateFrequency = UpdateFrequency.Update100;
+    SafeResetOnLoad();
 }
 
 public void Main(string argument, UpdateType updateSource)
@@ -31,6 +32,29 @@ public void Main(string argument, UpdateType updateSource)
     }
 
     FlushReplies();
+}
+
+private void SafeResetOnLoad()
+{
+    var thrusters = new List<IMyThrust>();
+    GridTerminalSystem.GetBlocksOfType<IMyThrust>(thrusters, b => Me.IsSameConstructAs(b));
+    foreach (var t in thrusters) t.ThrustOverride = 0f;
+
+    var gyros = new List<IMyGyro>();
+    GridTerminalSystem.GetBlocksOfType<IMyGyro>(gyros, b => Me.IsSameConstructAs(b));
+    foreach (var g in gyros) { g.GyroOverride = false; g.Pitch = 0f; g.Yaw = 0f; g.Roll = 0f; }
+
+    var welders = new List<IMyShipWelder>();
+    GridTerminalSystem.GetBlocksOfType<IMyShipWelder>(welders, b => Me.IsSameConstructAs(b));
+    foreach (var w in welders) w.Enabled = false;
+
+    var grinders = new List<IMyShipGrinder>();
+    GridTerminalSystem.GetBlocksOfType<IMyShipGrinder>(grinders, b => Me.IsSameConstructAs(b));
+    foreach (var g in grinders) g.Enabled = false;
+
+    var ctrls = new List<IMyShipController>();
+    GridTerminalSystem.GetBlocksOfType<IMyShipController>(ctrls, b => Me.IsSameConstructAs(b));
+    foreach (var c in ctrls) c.DampenersOverride = true;
 }
 
 private void FlushReplies()

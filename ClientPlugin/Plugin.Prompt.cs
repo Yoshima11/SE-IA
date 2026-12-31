@@ -95,7 +95,13 @@ namespace ClientPlugin
             try
             {
                 if (MyAPIGateway.Utilities != null)
-                    MyAPIGateway.Utilities.ShowMessage("SeAI", msg);
+                {
+                    string clean = (msg ?? "").Trim();
+                    if (clean.StartsWith("SeAI:", StringComparison.OrdinalIgnoreCase))
+                        clean = clean.Substring(5).Trim();
+                    if (clean.Length > 0)
+                        MyAPIGateway.Utilities.ShowMessage("SeAI", clean);
+                }
             }
             catch { }
         }
