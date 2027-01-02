@@ -180,7 +180,7 @@ namespace ClientPlugin
             string detail = tanks.Count > 0
                 ? " (" + string.Join(", ", tanks.Take(3)) + (tanks.Count > 3 ? "..." : "") + ")"
                 : "";
-            return $"{gas}: {pct:0}% de capacidad total{detail}";
+            return $"Reservas de {gas} al {pct:0}% de capacidad{detail}.";
         }
 
         private static bool IsInventoryQuestion(string order)
@@ -244,20 +244,25 @@ namespace ClientPlugin
             if (top.Count == 1)
             {
                 var it = top[0].item;
-                sb.Append($"{it.DisplayName}: {FormatAmount(it.TotalAmount)}");
+                sb.Append($"Hay {FormatAmount(it.TotalAmount)} de {it.DisplayName} disponibles");
                 if (it.PerContainer.Count > 1)
                 {
                     var topContainers = it.PerContainer.OrderByDescending(c => c.amount).Take(3);
-                    sb.Append(" (");
-                    sb.Append(string.Join(", ", topContainers.Select(c => $"{c.containerName}: {FormatAmount(c.amount)}")));
-                    if (it.PerContainer.Count > 3) sb.Append($", +{it.PerContainer.Count - 3} más");
-                    sb.Append(")");
+                    sb.Append(", distribuidos en ");
+                    sb.Append(string.Join(", ", topContainers.Select(c => $"{c.containerName} ({FormatAmount(c.amount)})")));
+                    if (it.PerContainer.Count > 3) sb.Append($" y {it.PerContainer.Count - 3} contenedores más");
                 }
+                else if (it.PerContainer.Count == 1)
+                {
+                    sb.Append($" en {it.PerContainer[0].containerName}");
+                }
+                sb.Append(".");
             }
             else
             {
-                sb.Append("Encontré varios ítems: ");
-                sb.Append(string.Join("; ", top.Select(t => $"{t.item.DisplayName}: {FormatAmount(t.item.TotalAmount)}")));
+                sb.Append("En el inventario hay ");
+                sb.Append(string.Join(", ", top.Select(t => $"{FormatAmount(t.item.TotalAmount)} de {t.item.DisplayName}")));
+                sb.Append(".");
             }
             return sb.ToString();
         }

@@ -43,7 +43,7 @@ namespace ClientPlugin
         private double GetDistanceToPlayer(VRage.Game.ModAPI.Ingame.IMyCubeGrid grid, Sandbox.ModAPI.Ingame.IMyProgrammableBlock pb = null)
         {
             var player = MySession.Static?.LocalHumanPlayer?.Character;
-            if (player == null) return 0;
+            if (player == null) return double.MaxValue;
             var pos = player.WorldMatrix.Translation;
             double dGrid = grid != null ? Vector3D.Distance(pos, grid.WorldMatrix.Translation) : double.MaxValue;
             double dPb = pb != null ? Vector3D.Distance(pos, pb.WorldMatrix.Translation) : double.MaxValue;
@@ -61,6 +61,7 @@ namespace ClientPlugin
                 {
                     if (entity is MyCubeGrid grid)
                     {
+                        if (grid.IsPreview || grid.Physics == null || grid.Closed || grid.MarkedForClose) continue;
                         foreach (var block in GetConstructBlocks(grid))
                         {
                             if (block is Sandbox.ModAPI.Ingame.IMyProgrammableBlock pb &&
@@ -68,6 +69,7 @@ namespace ClientPlugin
                                 seenPbIds.Add(pb.EntityId))
                             {
                                 var mainGrid = (pb.CubeGrid as MyCubeGrid) ?? grid;
+                                if (mainGrid.IsPreview || mainGrid.Physics == null || mainGrid.Closed || mainGrid.MarkedForClose) continue;
                                 candidates.Add((pb, mainGrid));
                             }
                         }

@@ -62,9 +62,29 @@ namespace ClientPlugin
                     if (stepsIdx >= 0)
                     {
                         int openBr = a.IndexOf('[', stepsIdx);
-                        int closeBr = a.LastIndexOf(']');
-                        if (openBr >= 0 && closeBr > openBr)
-                            stepsArr = a.Substring(openBr, closeBr - openBr + 1);
+                        if (openBr >= 0)
+                        {
+                            int depthBr = 0;
+                            int closeBr = -1;
+                            bool inStrBr = false;
+                            bool escBr = false;
+                            for (int bi = openBr; bi < a.Length; bi++)
+                            {
+                                char bc = a[bi];
+                                if (escBr) { escBr = false; continue; }
+                                if (bc == '\\' && inStrBr) { escBr = true; continue; }
+                                if (bc == '"') { inStrBr = !inStrBr; continue; }
+                                if (inStrBr) continue;
+                                if (bc == '[') depthBr++;
+                                else if (bc == ']')
+                                {
+                                    depthBr--;
+                                    if (depthBr == 0) { closeBr = bi; break; }
+                                }
+                            }
+                            if (closeBr > openBr)
+                                stepsArr = a.Substring(openBr, closeBr - openBr + 1);
+                        }
                     }
                     if (!string.IsNullOrEmpty(seqName) && seqName != "0" && stepsArr != "[]")
                     {
@@ -77,7 +97,36 @@ namespace ClientPlugin
 
             bool hasWorkStep = actions.Any(a => { var act = GetAction(a); return act == "WELD_STEP" || act == "GRIND_STEP"; });
             if (hasWorkStep)
+            {
                 actions = actions.Where(a => GetAction(a) != "WAIT").ToList();
+                bool hasTransferStep = actions.Any(a => GetAction(a) == "TRANSFER");
+                string ordLow = (_lastOrderText ?? "").ToLowerInvariant();
+                bool userAskedDock = ordLow.Contains("acopl") || ordLow.Contains("dock") || ordLow.Contains("conecta") ||
+                                     ordLow.Contains("recarg") || ordLow.Contains("descarg");
+                if (!hasTransferStep && !userAskedDock)
+                {
+                    int firstWorkIdx = actions.FindIndex(a => { var act = GetAction(a); return act == "WELD_STEP" || act == "GRIND_STEP"; });
+                    if (firstWorkIdx > 0)
+                    {
+                        int beforeCnt = actions.Count;
+                        var trimmed = new List<string>();
+                        for (int ai = 0; ai < actions.Count; ai++)
+                        {
+                            string actName = GetAction(actions[ai]);
+                            if (ai < firstWorkIdx && (actName == "DOCK" || actName == "NAVIGATE"))
+                                continue;
+                            trimmed.Add(actions[ai]);
+                        }
+                        int droppedPrefix = beforeCnt - trimmed.Count;
+                        if (droppedPrefix > 0)
+                        {
+                            actions = trimmed;
+                            json = "[" + string.Join(",", actions) + "]";
+                            Dbg($"[plan] Descartados {droppedPrefix} paso(s) previo(s) (DOCK/NAVIGATE) innecesarios antes de WELD_STEP/GRIND_STEP.");
+                        }
+                    }
+                }
+            }
             bool hasWait = actions.Any(a => GetAction(a) == "WAIT");
             int repeatCount = 1;
             float intervalSec = 0f;
@@ -135,6 +184,11 @@ namespace ClientPlugin
             {
                 specificTarget = byCode;
             }
+            else if (!string.IsNullOrEmpty(rawTarget) && rawTarget.Length >= 2 && rawTarget[0] == 'W'
+                && (char.IsDigit(rawTarget[1]) || (rawTarget.Length >= 3 && rawTarget[1] == 'P' && char.IsDigit(rawTarget[2]))))
+            {
+                return $"ERR|Objetivo '{rawTarget}' no está en el mapa actual (¿bloque ya soldado o contexto regenerado?). Repetí la orden si es necesario.";
+            }
             else if (!string.IsNullOrEmpty(rawTarget))
             {
                 // 2. Coincidencia por nombre real del bloque (ej. "contenedor 1", "refineria")
@@ -168,6 +222,7 @@ namespace ClientPlugin
 
                 if (_mission != null)
                 {
+                    long prevWeldTgtId1 = _mission.WeldTargetGridId;
                     _mission.WaitingForWeld = true;
                     _mission.WaitingForGrind = false;
                     _mission.WaitingForApproach = false;
@@ -176,6 +231,12 @@ namespace ClientPlugin
                     _mission.WeldTargetCode = specificTarget.Code;
                     _mission.WeldSingleBlockPos = specificTarget.GridPos;
                     _mission.NextWorkCheckUtc = DateTime.UtcNow;
+                    if (prevWeldTgtId1 != 0 && prevWeldTgtId1 != targetGrid.EntityId)
+                    {
+                        var stClear1 = GetNavState(_currentFlightGridId);
+                        stClear1.SkippedWorkBlocks.Clear();
+                        stClear1.UnreachableFailCount.Clear();
+                    }
                 }
                 _currentAutoMode = "WELD";
                 ShowChat($"Soldando {specificTarget.Code} ({specificTarget.BlockLabel}) en '{targetGrid.DisplayName}'.");
@@ -222,6 +283,7 @@ namespace ClientPlugin
 
             if (_mission != null)
             {
+                long prevWeldTgtId2 = _mission.WeldTargetGridId;
                 _mission.WaitingForWeld = true;
                 _mission.WaitingForGrind = false;
                 _mission.WaitingForApproach = false;
@@ -230,6 +292,12 @@ namespace ClientPlugin
                 _mission.WeldTargetCode = "";
                 _mission.WeldSingleBlockPos = null;
                 _mission.NextWorkCheckUtc = DateTime.UtcNow;
+                if (prevWeldTgtId2 != 0 && prevWeldTgtId2 != bestGrid.EntityId)
+                {
+                    var stClear2 = GetNavState(_currentFlightGridId);
+                    stClear2.SkippedWorkBlocks.Clear();
+                    stClear2.UnreachableFailCount.Clear();
+                }
                 // Evitar re-ejecutar WELD_STEP duplicados si ya se está soldando toda la estructura
                 if (_mission.PendingStepJsons.Count > 0)
                 {
@@ -243,6 +311,89 @@ namespace ClientPlugin
             _currentAutoMode = "WELD";
             ShowChat($"Soldando '{bestGrid.DisplayName}'.");
             return $"OK|Soldando '{bestGrid.DisplayName}'";
+        }
+
+        private string StartAgentMineStep(MyCubeGrid droneGrid, string targetQuery, string oreQuery)
+        {
+            var prof = ComputeDrillProfile(droneGrid);
+            if (!prof.HasDrills)
+                return "ERR|La nave no tiene taladros operativos (IMyShipDrill).";
+
+            VRageMath.Vector3D scanPos = droneGrid.PositionComp.WorldAABB.Center;
+            string label = string.IsNullOrWhiteSpace(targetQuery) ? "posición actual" : targetQuery;
+            if (!string.IsNullOrWhiteSpace(targetQuery) && targetQuery != "0" && targetQuery != "auto")
+            {
+                var matched = FindBestNavigationWaypoint(droneGrid, targetQuery, null);
+                if (matched != null)
+                {
+                    scanPos = matched.Coords;
+                    label = matched.Name;
+                }
+            }
+
+            var scan = ScanOreVein3D(scanPos, oreQuery, radiusMeters: 45.0, stepMeters: 3.0);
+            if (!scan.Found)
+                return $"ERR|No se detectó veta{(string.IsNullOrEmpty(scan.OreName) ? "" : $" de '{scan.OreName}'")} en '{label}'.";
+
+            string modeDesc = scan.IsPlanet
+                ? (prof.UseVerticalShaft ? "pozo vertical" : $"rampa <= {VRageMath.MathHelper.ToDegrees(prof.MaxSlopeRad):0}°")
+                : "ataque directo (espacio)";
+            VRageMath.Vector3D entryPos;
+            VRageMath.Vector3D chamberAnchor = scan.Centroid;
+            if (scan.IsPlanet)
+            {
+                var gravAtSurf = Sandbox.Game.GameSystems.MyGravityProviderSystem.CalculateNaturalGravityInPoint(scan.SurfacePoint);
+                VRageMath.Vector3D up = gravAtSurf.LengthSquared() > 0.01 ? -VRageMath.Vector3D.Normalize(gravAtSurf) : droneGrid.WorldMatrix.Up;
+                if (prof.UseVerticalShaft)
+                {
+                    entryPos = scan.SurfacePoint + up * 12.0;
+                    chamberAnchor = scan.Centroid + up * 3.0;
+                }
+                else
+                {
+                    double slopeTan = Math.Max(0.15, Math.Tan(prof.MaxSlopeRad));
+                    double horizDist = Math.Max(15.0, scan.DepthMeters / slopeTan);
+                    VRageMath.Vector3D rawDir = droneGrid.PositionComp.WorldAABB.Center - scan.SurfacePoint;
+                    VRageMath.Vector3D horizDir = rawDir - up * VRageMath.Vector3D.Dot(rawDir, up);
+                    if (horizDir.LengthSquared() < 0.1) horizDir = droneGrid.WorldMatrix.Backward - up * VRageMath.Vector3D.Dot(droneGrid.WorldMatrix.Backward, up);
+                    horizDir = horizDir.LengthSquared() > 0.01 ? VRageMath.Vector3D.Normalize(horizDir) : droneGrid.WorldMatrix.Backward;
+                    entryPos = scan.SurfacePoint + horizDir * horizDist + up * 8.0;
+                }
+            }
+            else
+            {
+                entryPos = scan.Centroid - prof.DrillForwardWorld * 18.0;
+                chamberAnchor = entryPos;
+            }
+            VRageMath.Vector3D mineNormal = (chamberAnchor - entryPos).LengthSquared() > 0.1
+                ? VRageMath.Vector3D.Normalize(chamberAnchor - entryPos)
+                : prof.DrillForwardWorld;
+
+            if (_mission != null)
+            {
+                _mission.WaitingForMine = true;
+                _mission.WaitingForWeld = false;
+                _mission.WaitingForGrind = false;
+                _mission.WaitingForApproach = false;
+                _mission.MinePhase = "TRANSIT";
+                _mission.MineOreName = scan.OreName;
+                _mission.MineTargetLabel = label;
+                _mission.MineEntryPos = entryPos;
+                _mission.ChamberAnchor = chamberAnchor;
+                _mission.MineNormal = mineNormal;
+                _mission.MineDepth = scan.DepthMeters;
+                _mission.MineOreTargets.Clear();
+                _mission.MineOreTargets.AddRange(scan.Points);
+                _mission.TunnelBreadcrumbs.Clear();
+                _mission.ChamberBreadcrumbs.Clear();
+                _mission.MineNeedsRechargeAfterExfil = false;
+                _mission.NextWorkCheckUtc = DateTime.UtcNow;
+            }
+            _currentAutoMode = "MINE";
+            Dbg($"[mine-plan] '{droneGrid.DisplayName}' ore='{(string.IsNullOrEmpty(scan.OreName) ? "ANY" : scan.OreName)}' pts={scan.Points.Count} depth={scan.DepthMeters:0.0}m mode='{modeDesc}' retreatThrust={prof.RetreatThrustN / 1000.0:0}kN");
+            ShowChat($"Iniciando minería en '{label}': {scan.Points.Count} muestras de {(string.IsNullOrEmpty(scan.OreName) ? "mineral" : scan.OreName)} (prof. {scan.DepthMeters:0} m, modo {modeDesc}).");
+            SetNativeAiWaypoint(droneGrid, entryPos, "MineEntry", 20f, true, false, 0f, out _, flightModeTag: "NAVIGATE");
+            return $"OK|Minería iniciada en '{label}' ({scan.Points.Count} muestras, {modeDesc})";
         }
 
         private string StartAgentGrindStep(MyCubeGrid droneGrid, string targetQuery)
@@ -285,6 +436,7 @@ namespace ClientPlugin
 
             if (_mission != null)
             {
+                long prevGrindTgtId = _mission.GrindTargetGridId;
                 _mission.WaitingForGrind = true;
                 _mission.WaitingForWeld = false;
                 _mission.WaitingForApproach = false;
@@ -293,6 +445,12 @@ namespace ClientPlugin
                 _mission.GrindTargetCode = "";
                 _mission.GrindSingleBlockPos = null;
                 _mission.NextWorkCheckUtc = DateTime.UtcNow;
+                if (prevGrindTgtId != 0 && prevGrindTgtId != bestGrid.EntityId)
+                {
+                    var stClearGrind = GetNavState(_currentFlightGridId);
+                    stClearGrind.SkippedWorkBlocks.Clear();
+                    stClearGrind.UnreachableFailCount.Clear();
+                }
             }
             _currentAutoMode = "GRIND";
             ShowChat($"Amolando '{bestGrid.DisplayName}'.");
@@ -384,6 +542,14 @@ namespace ClientPlugin
         private void ProcessActiveSequences()
         {
             if (_activeSequences.Count == 0) return;
+
+            // No ejecutar secuencia mientras hay vuelo/misión en curso —
+            // si no, dos steps bloqueantes consecutivos se pisan.
+            if (_activeNativeFlight != null) return;
+            if (_mission != null && (_mission.WaitingForPb || _mission.WaitingForWeld
+                                     || _mission.WaitingForGrind || _mission.WaitingForMine
+                                     || _mission.WaitingForRecharge))
+                return;
 
             var now = DateTime.UtcNow;
             for (int i = _activeSequences.Count - 1; i >= 0; i--)
@@ -725,19 +891,19 @@ namespace ClientPlugin
                 _mission.WaitingForPb = false;
 
                 // Ejecutar siguientes pasos encadenados en la cola FIFO
-                while (_mission != null && _mission.PendingStepJsons.Count > 0 && !_mission.WaitingForPb && !_mission.WaitingForWeld && !_mission.WaitingForGrind)
+                while (_mission != null && _mission.PendingStepJsons.Count > 0 && !_mission.WaitingForPb && !_mission.WaitingForWeld && !_mission.WaitingForGrind && !_mission.WaitingForMine && !_mission.WaitingForRecharge)
                 {
                     string nextStepJson = _mission.PendingStepJsons.Dequeue();
                     Dbg($"[chain] Siguiente paso tras vuelo ({_mission.PendingStepJsons.Count} restantes): {nextStepJson}");
                     var chainRes = ExecuteSinglePlanStep($"[{nextStepJson}]", grid, out bool chainSent);
                     if (!chainSent && chainRes.Count > 0)
                         FormatAndShowResponse(chainRes);
-                    if (chainSent || _activeNativeFlight != null || _mission == null || _mission.WaitingForWeld || _mission.WaitingForGrind)
+                    if (chainSent || _activeNativeFlight != null || _mission == null || _mission.WaitingForWeld || _mission.WaitingForGrind || _mission.WaitingForMine || _mission.WaitingForRecharge)
                         return;
                 }
 
                 // Solo abortar si no hay weld/grind en curso Y no quedan pasos en cola
-                if (_mission != null && !_mission.WaitingForWeld && !_mission.WaitingForGrind && _mission.PendingStepJsons.Count == 0)
+                if (_mission != null && !_mission.WaitingForWeld && !_mission.WaitingForGrind && !_mission.WaitingForMine && !_mission.WaitingForRecharge && _mission.PendingStepJsons.Count == 0)
                 {
                     AbortMission();
                     ShowChat(completionMsg);
@@ -889,8 +1055,16 @@ namespace ClientPlugin
                         string shipSnapshot = BuildTacticalTelemetry(grid);
                         Task.Run(() =>
                         {
-                            string reply = ChatWithAi(orderSnapshot, shipSnapshot);
-                            _outputQueue.Enqueue((reply, null));
+                            try
+                            {
+                                string reply = ChatWithAi(orderSnapshot, shipSnapshot);
+                                _outputQueue.Enqueue((reply, null));
+                            }
+                            catch (Exception ex)
+                            {
+                                Dbg("ERROR ChatWithAi: " + ex);
+                                _outputQueue.Enqueue(("No fue posible procesar la consulta.", null));
+                            }
                         });
                         break;
                     }
@@ -934,6 +1108,21 @@ namespace ClientPlugin
 
                             foreach (var target in GetTargetBlocks(a))
                             {
+                                MyCubeBlock targetBlockCheck = null;
+                                if (target.entityId.HasValue)
+                                {
+                                    foreach (var cb in GetConstructBlocks(grid))
+                                        if (cb.EntityId == target.entityId.Value) { targetBlockCheck = cb; break; }
+                                }
+                                else
+                                {
+                                    targetBlockCheck = FindBlockByCodeOrName(grid, target.resolvedName);
+                                }
+                                if (targetBlockCheck != null && IsProtectedPb(targetBlockCheck))
+                                {
+                                    localFeedback.Add($"ERR|No puedo modificar '{target.resolvedName}' — es el bloque de control");
+                                    continue;
+                                }
                                 if (target.entityId.HasValue)
                                     AddUniqueCommand($"SET_PROP_ID|{target.entityId.Value}|{prop}|{type}|{value}");
                                 else
@@ -1276,7 +1465,59 @@ namespace ClientPlugin
                         break;
                     }
 
+                    case "COMBAT":
+                    case "ATTACK":
+                    case "DEFEND":
+                    case "RETREAT":
+                    {
+                        string cMode = act == "ATTACK" ? "aggressive"
+                            : act == "DEFEND" ? "defensive"
+                            : act == "RETREAT" ? "retreat"
+                            : (Extract(a, "mode") ?? "defensive");
+
+                        string cTarget = (Extract(a, "target") ?? Extract(a, "name") ?? "").Trim();
+                        long cTgtId = 0;
+                        long cAnchorGridId = 0;
+                        VRageMath.Vector3D? cAnchorPos = null;
+
+                        if (!string.IsNullOrEmpty(cTarget) && cTarget != "0")
+                        {
+                            var (_, resolvedGrid) = FindTarget(cTarget, silent: true);
+                            if (resolvedGrid != null)
+                            {
+                                if (cMode.Equals("defensive", StringComparison.OrdinalIgnoreCase) ||
+                                    cMode.Equals("defend", StringComparison.OrdinalIgnoreCase) ||
+                                    cMode.Equals("retreat", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    cAnchorGridId = resolvedGrid.EntityId;
+                                    cAnchorPos = resolvedGrid.PositionComp.WorldAABB.Center;
+                                }
+                                else
+                                {
+                                    cTgtId = resolvedGrid.EntityId;
+                                }
+                            }
+                        }
+
+                        double cRange = 650.0;
+                        double cLeash = 1200.0;
+                        double cRetreatHp = 0.60;
+                        if (double.TryParse(Extract(a, "range") ?? "", System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double rVal) && rVal > 50.0)
+                            cRange = rVal;
+                        if (double.TryParse(Extract(a, "leash") ?? "", System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double lVal) && lVal > 100.0)
+                            cLeash = lVal;
+                        if (double.TryParse(Extract(a, "retreatHpPct") ?? "", System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double hVal) && hVal > 0.05 && hVal <= 1.0)
+                            cRetreatHp = hVal;
+
+                        if (StartCombatAutonomous(grid, cMode, cTgtId, cAnchorPos, cAnchorGridId, cAnchorPos, cRange, cLeash, cRetreatHp))
+                            localFeedback.Add($"OK|Combate autónomo '{cMode}' iniciado en '{grid.DisplayName}'.");
+                        else
+                            localFeedback.Add($"ERR|No se pudo iniciar combate autónomo '{cMode}' en '{grid.DisplayName}'.");
+                        break;
+                    }
+
                     case "STOP":
+                        StopCombatAutonomous(grid);
                         StopNativeAi(grid);
                         AbortMission();
                         AddUniqueCommand("STOP");
@@ -1301,6 +1542,31 @@ namespace ClientPlugin
                         if (startResult.StartsWith("ERR|"))
                         {
                             AbortChainWithExplanation("Soldadura", startResult.Substring(4));
+                            return localFeedback;
+                        }
+                        localFeedback.Add(startResult);
+                        break;
+                    }
+
+                    case "MINE_STEP":
+                    {
+                        queuedBlockingMotion = true;
+                        if (_mission == null)
+                            _mission = new ActiveMission
+                            {
+                                Goal = _lastOrderText,
+                                TargetGridName = grid.DisplayName,
+                                TargetGridId = grid.EntityId
+                            };
+
+                        var targetName = Extract(a, "target");
+                        if (string.IsNullOrEmpty(targetName) || targetName == "0")
+                            targetName = Extract(a, "name");
+                        var oreName = Extract(a, "ore");
+                        var startResult = StartAgentMineStep(grid, targetName, oreName);
+                        if (startResult.StartsWith("ERR|"))
+                        {
+                            AbortChainWithExplanation("Minería", startResult.Substring(4));
                             return localFeedback;
                         }
                         localFeedback.Add(startResult);
@@ -1527,7 +1793,6 @@ namespace ClientPlugin
                 sentToPb = SendBatchToPb(commands, grid.DisplayName);
                 if (sentToPb)
                 {
-                    _pendingLocalNotes.Clear();
                     _pendingLocalNotes.AddRange(localFeedback);
                     if (_mission != null && (queuedBlockingMotion || _mission.PendingStepJsons.Count > 0 || continueAgentLocally))
                         _mission.WaitingForPb = true;
@@ -1712,7 +1977,7 @@ namespace ClientPlugin
                 }
             }
 
-            int movedTypes = PullComponentsFromBaseToDrone(srcGrid, dstGrid, needed);
+            int movedTypes = PullComponentsFromBaseToDrone(srcGrid, dstGrid, needed, enforceWeightLimit: direction != "to_base");
 
             _inventoryCache.Remove(droneGrid.EntityId);
             _inventoryCache.Remove(otherGrid.EntityId);
@@ -1722,7 +1987,7 @@ namespace ClientPlugin
 
             if (movedTypes > 0)
             {
-                string okMsg = $"TRANSFER_CARGO completed ({direction}, item={itemSubtype}, requested={effectiveCount}). Ship mass now {curT:0.1}t (safe lift limit {maxSafeT:0.1}t).";
+                string okMsg = $"TRANSFER_CARGO completed ({direction}, item={itemSubtype}, requested={effectiveCount}). Ship mass now {curT:0.0}t (safe lift limit {maxSafeT:0.0}t).";
                 Dbg($"[transfer] {okMsg}");
                 return okMsg;
             }
@@ -1756,7 +2021,7 @@ namespace ClientPlugin
             catch { }
             string failMsg;
             if (shipFull)
-                failMsg = $"TRANSFER_CARGO failed: ship at weight limit ({curT:0.1}t / {maxSafeT:0.1}t). Unload or reduce cargo before transferring.";
+                failMsg = $"TRANSFER_CARGO failed: ship at weight limit ({curT:0.0}t / {maxSafeT:0.0}t). Unload or reduce cargo before transferring.";
             else if (!itemAvailable)
                 failMsg = $"TRANSFER_CARGO failed: '{itemSubtype}' not found in '{srcGrid.DisplayName}'. Check inventory or use INSPECT_INVENTORY.";
             else
@@ -1765,7 +2030,7 @@ namespace ClientPlugin
             return failMsg;
         }
 
-        private static int PullComponentsFromBaseToDrone(MyCubeGrid baseGrid, MyCubeGrid droneGrid, Dictionary<string, int> needed)
+        private static int PullComponentsFromBaseToDrone(MyCubeGrid baseGrid, MyCubeGrid droneGrid, Dictionary<string, int> needed, bool enforceWeightLimit = true)
         {
             var droneTargets = GetConstructBlocks(droneGrid)
                 .Where(b => b.HasInventory && (b is IMyCargoContainer || b is IMyShipWelder))
@@ -1775,7 +2040,7 @@ namespace ClientPlugin
 
             if (droneTargets.Count == 0) return 0;
 
-            double maxSafeMassKg = GetMaxSafeLoadableMassKg(droneGrid);
+            double maxSafeMassKg = enforceWeightLimit ? GetMaxSafeLoadableMassKg(droneGrid) : double.MaxValue;
             double currentMassKg = droneGrid.Physics?.Mass ?? 0.0;
             bool hitWeightLimit = false;
 
@@ -1844,7 +2109,7 @@ namespace ClientPlugin
             }
 
             if (hitWeightLimit)
-                Dbg($"[weight-limit] Carga detenida al alcanzar el 85% de sustentación ({currentMassKg / 1000.0:0.1} t / {(maxSafeMassKg / 0.85) / 1000.0:0.1} t máx)");
+                Dbg($"[weight-limit] Carga detenida al alcanzar el 85% de sustentación ({currentMassKg / 1000.0:0.0} t / {(maxSafeMassKg / 0.85) / 1000.0:0.0} t máx)");
 
             return typesFilled;
         }
@@ -1852,6 +2117,9 @@ namespace ClientPlugin
         private void PollStateFromLastPb()
         {
             if (_pbByGrid.Count == 0) return;
+            long savedPbGridId = _currentPbGridId;
+            long savedMissionGridId = _currentMissionGridId;
+            long savedFlightGridId = _currentFlightGridId;
             var ids = _pbByGrid.Keys.ToList();
             for (int i = 0; i < ids.Count; i++)
             {
@@ -1866,6 +2134,9 @@ namespace ClientPlugin
                 _currentFlightGridId = gid;
                 PollStateFromSinglePb();
             }
+            _currentPbGridId = savedPbGridId;
+            _currentMissionGridId = savedMissionGridId;
+            _currentFlightGridId = savedFlightGridId;
         }
 
         private void PollStateFromSinglePb()
@@ -1929,7 +2200,7 @@ namespace ClientPlugin
                         return;
                     }
 
-                    while (_mission != null && _mission.PendingStepJsons.Count > 0 && !_mission.WaitingForPb && !_mission.WaitingForWeld && !_mission.WaitingForGrind)
+                    while (_mission != null && _mission.PendingStepJsons.Count > 0 && !_mission.WaitingForPb && !_mission.WaitingForWeld && !_mission.WaitingForGrind && !_mission.WaitingForMine && !_mission.WaitingForRecharge)
                     {
                         if (!(_lastPb.CubeGrid is MyCubeGrid nextGrid)) break;
                         string nextStepJson = _mission.PendingStepJsons.Dequeue();
@@ -1986,8 +2257,8 @@ namespace ClientPlugin
             if (errs.Count == 0)
             {
                 string quick = oks.Count == 1
-                    ? $"Afirmativo, capitán. {oks[0]}."
-                    : $"Afirmativo, capitán: {string.Join("; ", oks.Take(4))}{(oks.Count > 4 ? $" y {oks.Count - 4} más" : "")}.";
+                    ? $"{oks[0].TrimEnd('.')}."
+                    : $"{string.Join(". ", oks.Take(4).Select(s => s.TrimEnd('.')))}{(oks.Count > 4 ? $" y {oks.Count - 4} operaciones más" : "")}.";
                 ShowChat(quick);
                 return;
             }
@@ -2230,7 +2501,7 @@ namespace ClientPlugin
                 if (grid == null)
                 {
                     Dbg($"LIST_BLOCKS: no se encontró grid (target='{targetGrid ?? "(auto)"}')");
-                    ShowChat("No se encontró la grid objetivo");
+                    ShowChat("No se encontró la estructura objetivo.");
                     return;
                 }
 
@@ -2383,12 +2654,16 @@ namespace ClientPlugin
 
             var welders = GetConstructBlocks(droneGrid).OfType<IMyShipWelder>().Where(w => w.IsFunctional).ToList();
             var welderCenter = welders.Count > 0
-                ? welders.Aggregate(VRageMath.Vector3D.Zero, (acc, w) => acc + w.WorldMatrix.Translation) / welders.Count
+                ? welders.Aggregate(VRageMath.Vector3D.Zero, (acc, w) => acc + w.WorldMatrix.Translation + w.WorldMatrix.Forward * ((w as MyCubeBlock)?.PositionComp?.LocalAABB.HalfExtents.Z ?? 0.0)) / welders.Count
                 : droneGrid.WorldMatrix.Translation;
 
             var gridCenter = targetGrid.PositionComp.WorldVolume.Center;
             var candidates = new List<(double score, VRageMath.Vector3D pos, VRageMath.Vector3D normal, VRage.Game.ModAPI.IMySlimBlock slim, bool isProjected)>();
 
+            string ordProj = (_lastOrderText ?? "").ToLowerInvariant();
+            bool preferProjected = ordProj.Contains("proyector") || ordProj.Contains("proyeccion") ||
+                                   ordProj.Contains("proyección") || ordProj.Contains("projector");
+            if (!preferProjected)
             foreach (VRage.Game.ModAPI.IMySlimBlock slim in targetGrid.GetBlocks())
             {
                 if (slim.IsFullIntegrity) continue;
@@ -2415,31 +2690,40 @@ namespace ClientPlugin
                 };
                 VRageMath.Vector3D bestNormal = upAtBlk;
                 double bestFaceScore = -999.0;
+                bool hasClearFace = false;
                 foreach (var d in dirs)
                 {
                     if (targetGrid.GetCubeBlock(slim.Position + d) != null) continue; // Cara tapada por otro bloque
                     var worldDir = VRageMath.Vector3D.TransformNormal((VRageMath.Vector3D)d, targetGrid.WorldMatrix);
                     worldDir.Normalize();
                     double fScore = VRageMath.Vector3D.Dot(worldDir, upAtBlk) * 2.0 + VRageMath.Vector3D.Dot(worldDir, VRageMath.Vector3D.Normalize(welderCenter - wPos));
-                    if (fScore > bestFaceScore) { bestFaceScore = fScore; bestNormal = worldDir; }
+                    if (fScore > bestFaceScore) { bestFaceScore = fScore; bestNormal = worldDir; hasClearFace = true; }
                 }
-                candidates.Add((score, wPos, bestNormal, slim, false));
+                if (hasClearFace)
+                    candidates.Add((score, wPos, bestNormal, slim, false));
             }
 
             if (candidates.Count == 0)
             {
                 var projBlocks = new List<VRage.Game.ModAPI.IMySlimBlock>();
-                foreach (var b in targetGrid.GetFatBlocks<MyCubeBlock>())
+                var mechProjGrp = MyCubeGridGroups.Static?.Mechanical?.GetGroup(targetGrid);
+                var projGrids = mechProjGrp != null
+                    ? mechProjGrp.Nodes.Select(n => n.NodeData).Where(g => g != null && !g.IsPreview && g.EntityId != droneGrid.EntityId)
+                    : new[] { targetGrid };
+                foreach (var pg in projGrids)
+                foreach (var b in pg.GetFatBlocks<MyCubeBlock>())
                 {
                     if (!(b is Sandbox.ModAPI.IMyProjector proj) || !proj.IsWorking || proj.ProjectedGrid == null) continue;
                     projBlocks.Clear();
                     proj.ProjectedGrid.GetBlocks(projBlocks);
                     foreach (var pSlim in projBlocks)
                     {
-                        if (onlyAtGridPos.HasValue && pSlim.Position != onlyAtGridPos.Value) continue;
                         if (proj.CanBuild(pSlim, true) != Sandbox.ModAPI.BuildCheckResult.OK) continue;
 
                         var wPos = proj.ProjectedGrid.GridIntegerToWorld(pSlim.Position);
+                        var pRootCell = targetGrid.WorldToGridInteger(wPos);
+                        if (onlyAtGridPos.HasValue && pRootCell != onlyAtGridPos.Value) continue;
+                        if (!onlyAtGridPos.HasValue && _skippedWorkBlocks.TryGetValue(pRootCell, out var pSkipUntil) && DateTime.UtcNow < pSkipUntil) continue;
                         double distToWelder = VRageMath.Vector3D.Distance(welderCenter, wPos);
                         double distFromCenter = VRageMath.Vector3D.Distance(gridCenter, wPos);
                         double score = distToWelder - (distFromCenter * 0.35);
@@ -2484,7 +2768,7 @@ namespace ClientPlugin
                 }
             }
 
-            if (maxUpThrustN <= 1.0) return double.MaxValue;
+            if (maxUpThrustN <= 1.0) return droneGrid.Physics?.Mass ?? 0.0;
             return (maxUpThrustN * 0.85) / gravMag;
         }
 
@@ -2590,32 +2874,10 @@ namespace ClientPlugin
         {
             var waypoints = GetActiveNavigationWaypoints(grid).ToList();
 
-            // Incluir también las rejillas aliadas/propias cercanas por su nombre real (ej. 'base')
-            if (grid != null)
-            {
-                var myPos = grid.WorldMatrix.Translation;
-                long playerId = Sandbox.Game.World.MySession.Static?.LocalPlayerId ?? 0;
-                foreach (var ent in MyEntities.GetEntities())
-                {
-                    if (!(ent is MyCubeGrid other) || other == grid || string.IsNullOrWhiteSpace(other.DisplayName)) continue;
-                    double d = VRageMath.Vector3D.Distance(myPos, other.WorldMatrix.Translation);
-                    if (d > 10000.0) continue;
-
-                    bool isAlly = other.GetFatBlocks<MyCubeBlock>().Any(b =>
-                        b.OwnerId != 0 &&
-                        (b.GetUserRelationToOwner(playerId) == VRage.Game.MyRelationsBetweenPlayerAndBlock.Owner ||
-                         b.GetUserRelationToOwner(playerId) == VRage.Game.MyRelationsBetweenPlayerAndBlock.Friends));
-
-                    waypoints.Add(new NavWaypoint
-                    {
-                        Name = other.DisplayName,
-                        GridName = other.DisplayName,
-                        Type = "Grid",
-                        Coords = other.PositionComp.WorldAABB.Center,
-                        Relation = isAlly ? "Ally" : "Neutral"
-                    });
-                }
-            }
+            // NOTE: GetActiveNavigationWaypoints ya incluye TODOS los grids en 15km
+            // (con GridId + Relation). El loop manual que agregaba duplicados sin
+            // Relation fue removido: "neutralizaba" enemigos al agregar la misma
+            // grilla como Neutral, anulando el rechazo de Enemy en el scoring.
 
             if (waypoints.Count == 0 || string.IsNullOrWhiteSpace(queryName)) return null;
 
@@ -2672,9 +2934,9 @@ namespace ClientPlugin
                 else if (dist < 3000.0) score += 10;
 
                 string rel = w.Relation ?? "Unknown";
+                if (rel == "Enemy") continue;
                 if (rel == "Ally") score += 25;
                 else if (rel == "Neutral") score += 10;
-                else if (rel == "Enemy") score -= 60;
 
                 if (score > bestScore)
                 {

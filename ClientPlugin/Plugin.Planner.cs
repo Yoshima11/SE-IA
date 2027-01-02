@@ -34,6 +34,8 @@ namespace ClientPlugin
             "14. INSPECT_INVENTORY: {\"action\":\"INSPECT_INVENTORY\",\"block\":\"B1|ALL\"} — returns items in a block's inventory (or all).\n" +
             "15. SAVE_SEQUENCE: {\"action\":\"SAVE_SEQUENCE\",\"name\":\"<trigger phrase>\",\"steps\":[...]}\n" +
             "16. WAIT: {\"action\":\"WAIT\",\"seconds\":5}\n" +
+            "17. MINE_STEP: {\"action\":\"MINE_STEP\",\"target\":\"<GPS o zona>\",\"ore\":\"Iron\"}\n" +
+            "18. COMBAT / ATTACK / DEFEND / RETREAT: {\"action\":\"ATTACK\",\"target\":\"<enemyGrid>\",\"range\":650} | {\"action\":\"DEFEND\",\"target\":\"<baseOrAlly>\",\"range\":650,\"leash\":1200} | {\"action\":\"RETREAT\",\"target\":\"<baseOrSafe>\"} | {\"action\":\"COMBAT\",\"mode\":\"aggressive|defensive|retreat|idle\",\"target\":\"<name>\",\"range\":650,\"leash\":1200,\"retreatHpPct\":0.60}\n" +
             "\n" +
             "## OPTIONAL FIELDS (any action)\n" +
             "- \"repeat\": N — repeat the whole plan N times (max 20).\n" +
@@ -42,6 +44,7 @@ namespace ClientPlugin
             "## RULES\n" +
             "- Output a sequential JSON array for multi-step orders (e.g. NAVIGATE -> DOCK -> TRANSFER -> NAVIGATE -> DOCK -> TRANSFER).\n" +
             "- NEVER use BLOCK Connect on an Unconnected connector; ALWAYS use DOCK.\n" +
+            "- COMBAT: For 'ataca/combate/intercepta/elimina', use ATTACK (or COMBAT mode=aggressive). For 'defiende/protege/escolta base', use DEFEND (or COMBAT mode=defensive). For 'retirate/vuelve/huye', use RETREAT. Prefer these over AI_MODE because they work without vanilla AI blocks.\n" +
             "- When the order asks to dock/atraca/acopla at a distant base or signal, ALWAYS chain NAVIGATE followed by DOCK (e.g. [{\"action\":\"NAVIGATE\",...},{\"action\":\"DOCK\",\"target\":\"Base\"}]).\n" +
             "- Check TacticalStatus before AI_MODE attack: if Weapons=0 or AI_Offensive=None, explain with SAY.\n" +
             "- For questions about ship weight, lift capacity, flight capability or recipes, output [{\"action\":\"CHAT\"}].\n" +
@@ -130,6 +133,15 @@ namespace ClientPlugin
             "Order: muele la nave SmallShip\n" +
             "[{\"action\":\"GRIND_STEP\",\"target\":\"SmallShip\"}]\n" +
             "\n" +
+            "Order: ataca la nave enemiga Raider\n" +
+            "[{\"action\":\"ATTACK\",\"target\":\"Raider\",\"range\":650}]\n" +
+            "\n" +
+            "Order: defiende la base Base-P\n" +
+            "[{\"action\":\"DEFEND\",\"target\":\"Base-P\",\"range\":650,\"leash\":1200}]\n" +
+            "\n" +
+            "Order: retirate a Base-P\n" +
+            "[{\"action\":\"RETREAT\",\"target\":\"Base-P\"}]\n" +
+            "\n" +
             "Order: fabrica 50 placas de acero\n" +
             "[{\"action\":\"PRODUCE\",\"block\":\"auto\",\"item\":\"SteelPlate\",\"count\":50,\"mode\":\"craft\"}]\n" +
             "\n" +
@@ -167,6 +179,10 @@ namespace ClientPlugin
             }
 
             sb.Append($"Order: {order}");
+            sb.Append("\n\n[REMINDER: Output ONLY a JSON array starting with [ and ending with ]. ");
+            sb.Append("Block codes: B1-B80. Weld targets: W1-W15. ");
+            sb.Append("Use WELD_STEP/GRIND_STEP for weld/grind, NEVER BLOCK TurnOn on tools. ");
+            sb.Append("If a block is not in the list, use INSPECT_BLOCK with its name.]");
             return GenerateShort(PlannerSystemPrompt, sb.ToString(), maxNewTokens: 600);
         }
     }

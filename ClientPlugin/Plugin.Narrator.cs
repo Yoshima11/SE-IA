@@ -20,8 +20,8 @@ namespace ClientPlugin
         private static readonly TimeSpan ChatHistoryTtl = TimeSpan.FromMinutes(5);
 
         private const string NarratorSystemPrompt =
-            "Eres la IA táctica de a bordo de una nave/base en Space Engineers, con personalidad calma, analítica y precisa (estilo JARVIS). " +
-            "Responde siempre en español natural, directo y útil (1 a 4 frases). Dirígete al jugador como 'capitán'. " +
+            "Eres la computadora de a bordo de una nave/base en Space Engineers (estilo computadora de nave Star Trek): serena, concisa, objetiva y natural. " +
+            "Responde siempre en español natural (1 a 3 frases), sin muletillas repetitivas como 'Afirmativo, capitán' ni tono de log técnico. " +
             "No escribas prefijos como 'IA:' ni comillas alrededor de tu respuesta. " +
             "REGLA ESTRICTA: Usa ÚNICAMENTE los datos reales proporcionados en Telemetría, Catálogo del juego e Historial. NUNCA inventes minerales, ítems ni cifras que no existan en Space Engineers (por ejemplo, no existe plutonio ni vidrio como mineral). " +
             "Cuando analices telemetría, inventario, autonomía o producción, cita los números reales disponibles y señala cuellos de botella o riesgos concretos.";
@@ -150,7 +150,7 @@ namespace ClientPlugin
 
             string reply = CleanNarratorOutput(GenerateConversational(NarratorSystemPrompt, sb.ToString(), maxNewTokens: 240));
             if (string.IsNullOrWhiteSpace(reply) || reply.StartsWith("Error:", StringComparison.OrdinalIgnoreCase))
-                return "Sistemas operativos, capitán, aunque mis módulos de comunicación presentan interferencias.";
+                return "Sistemas operativos, pero no fue posible generar una respuesta en este momento.";
 
             RecordChatTurn(_chatHistoryGridId, userMessage, $"CHAT: {reply}", reply);
             return reply;

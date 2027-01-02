@@ -39,10 +39,13 @@ namespace ClientPlugin
             public List<MyCubeGrid> GuardNearbyGrids = new List<MyCubeGrid>();
             public DateTime LastGuardLogUtc = DateTime.MinValue;
             public readonly Dictionary<Vector3I, DateTime> SkippedWorkBlocks = new Dictionary<Vector3I, DateTime>();
+            public readonly Dictionary<Vector3I, int> UnreachableFailCount = new Dictionary<Vector3I, int>();
             public Vector3I? ProgressCell;
             public float ProgressIntegrity;
             public DateTime ProgressSinceUtc;
             public int ProgressRetries;
+            public bool CloseRangeTimerReset;
+            public DateTime LastWorkNavDbgUtc;
             public Vector3D? AvoidFaceNormal;
         }
 
@@ -63,6 +66,7 @@ namespace ClientPlugin
         private float _progressIntegrity { get => GetNavState(_currentFlightGridId).ProgressIntegrity; set => GetNavState(_currentFlightGridId).ProgressIntegrity = value; }
         private DateTime _progressSinceUtc { get => GetNavState(_currentFlightGridId).ProgressSinceUtc; set => GetNavState(_currentFlightGridId).ProgressSinceUtc = value; }
         private int _progressRetries { get => GetNavState(_currentFlightGridId).ProgressRetries; set => GetNavState(_currentFlightGridId).ProgressRetries = value; }
+        private readonly Dictionary<string, int> _hardCellRetries = new Dictionary<string, int>();
         private Vector3D? _avoidFaceNormal { get => GetNavState(_currentFlightGridId).AvoidFaceNormal; set => GetNavState(_currentFlightGridId).AvoidFaceNormal = value; }
 
         private sealed class WorkMinHeap
@@ -306,6 +310,14 @@ namespace ClientPlugin
             return found;
         }
 
+        private static bool GetDrillLocalOffset(MyCubeGrid droneGrid, out Vector3D toolOffsetLocal, out Vector3D drillFwdWorld)
+        {
+            var prof = ComputeDrillProfile(droneGrid);
+            toolOffsetLocal = prof.DrillOffsetLocal;
+            drillFwdWorld = prof.DrillForwardWorld;
+            return prof.HasDrills;
+        }
+
         private static bool IsVoxelHit(MyCubeGrid droneGrid, List<Sandbox.ModAPI.IMyCameraBlock> cams, Vector3D origin, Vector3D dir, double range)
         {
             Vector3D hit = CastLidarRay(droneGrid, cams, origin, dir, range, out long hitId);
@@ -313,6 +325,9 @@ namespace ClientPlugin
             var ent = MyEntities.GetEntityById(hitId);
             return ent is MyVoxelBase;
         }
+
+        private static string _lastClearFailKind = "";
+        private static string _lastClearFailDetail = "";
 
         private static bool IsShipShapeClear(
             MyCubeGrid droneGrid,
@@ -345,7 +360,7 @@ namespace ClientPlugin
             for (int g = 0; g < nearbyGrids.Count; g++)
             {
                 var ng = nearbyGrids[g];
-                if (ng == null || ng.Closed) continue;
+                if (ng == null || ng.Closed || ng.IsPreview || ng.Physics == null) continue;
                 Vector3I mn = new Vector3I(int.MaxValue, int.MaxValue, int.MaxValue);
                 Vector3I mx = new Vector3I(int.MinValue, int.MinValue, int.MinValue);
                 for (int ci = 0; ci < 8; ci++)
@@ -376,19 +391,26 @@ namespace ClientPlugin
                     Vector3D bWorldCenter = Vector3D.Transform(bLocalCenter, ngMat);
                     var bObb = new MyOrientedBoundingBoxD(bWorldCenter, bHalf, ngRot);
                     if (shipObb.Intersects(ref bObb))
+                    {
+                        _lastClearFailKind = "grid";
+                        _lastClearFailDetail = $"{ng.DisplayName}{cell}";
                         return false;
+                    }
                 }
             }
 
             if (useOpenSkyGroundCheck && planet != null)
             {
-                double rPad = shape.BlockRadius + blockMargin;
                 for (int ci = 0; ci < 8; ci++)
                 {
                     Vector3D probe = obbCorners[ci];
                     Vector3D surf = planet.GetClosestSurfacePointGlobal(ref probe);
-                    if (Vector3D.Dot(obbCorners[ci] - surf, planetUp) < rPad * 0.5)
+                    if (Vector3D.Dot(obbCorners[ci] - surf, planetUp) < 0.0)
+                    {
+                        _lastClearFailKind = "gnd";
+                        _lastClearFailDetail = $"alt={Vector3D.Dot(obbCorners[ci] - surf, planetUp):0.2}m";
                         return false;
+                    }
                 }
             }
 
@@ -402,7 +424,11 @@ namespace ClientPlugin
                     double len = worldVec.Length();
                     if (len < 0.2) continue;
                     if (IsVoxelHit(droneGrid, cams, centerPos, worldVec / len, len + blockMargin))
+                    {
+                        _lastClearFailKind = "vox";
+                        _lastClearFailDetail = $"axis={i}";
                         return false;
+                    }
                 }
             }
 
@@ -500,11 +526,11 @@ namespace ClientPlugin
             var searchSphere = new BoundingSphereD(boxCenter, boxRadius);
             var nearbyEnts = new List<MyEntity>();
             MyGamePruningStructure.GetAllTopMostEntitiesInSphere(ref searchSphere, nearbyEnts);
-            var nearbyGrids = nearbyEnts.OfType<MyCubeGrid>().Where(g => g != droneGrid).ToList();
+            var nearbyGrids = nearbyEnts.OfType<MyCubeGrid>().Where(g => g != droneGrid && !g.IsPreview && g.Physics != null).ToList();
             if (!nearbyGrids.Contains(targetGrid)) nearbyGrids.Add(targetGrid);
 
             double blockHalf = targetGrid.GridSizeEnum == VRage.Game.MyCubeSize.Large ? 1.25 : 0.25;
-            double hullMargin = 0.85;
+            double hullMargin = isWeld ? 0.85 : 0.10;
             Vector3D startFwd = ClampWorkForward(droneGrid.WorldMatrix.Forward, hasGrav, planetUp, maxSinTilt, droneGrid.WorldMatrix.Forward);
 
             var candidateDirs = new List<Vector3D> { preferredNormal };
@@ -533,10 +559,17 @@ namespace ClientPlugin
 
             // Probar distancias dentro del alcance real de soldador/amoladora
             // Fase 1 (A*): apuntar SIEMPRE a una zona de staging holgada frente a la cara libre (evita astar_no_path)
-            double[] standoffsStrict = { 3.5, 4.5, 5.5, 2.5 };
-            double[] standoffsTight  = { 3.5, 4.5, 5.5, 2.5, 6.0 };
+            bool isCloserRetry = _progressRetries >= 1;
+            if (isWeld && isCloserRetry) hullMargin = Math.Max(0.25, hullMargin * 0.5);
+            double[] standoffsStrict = !isWeld
+                ? new[] { 0.8, 1.5, 2.2, 3.0 }
+                : (isCloserRetry ? new[] { 1.5, 2.0, 2.5, 3.0 } : new[] { 3.5, 4.5, 5.5, 2.5 });
+            double[] standoffsTight = !isWeld
+                ? new[] { 0.5, 1.0, 1.5, 2.2, 3.0 }
+                : (isCloserRetry ? new[] { 1.0, 1.5, 2.0, 2.5, 3.0 } : new[] { 3.5, 4.5, 5.5, 2.5, 2.0, 1.5, 6.0 });
             var goalCandidates = new List<(Vector3I cell, Vector3D center, Vector3D dir, double score)>();
-            int losRej = 0, clrRej = 0;
+            int losRej = 0, clrRej = 0, clrGrid = 0, clrGnd = 0, clrVox = 0;
+            string sampleHit = "";
 
             void CollectGoalCandidates(bool honorAvoid, List<Vector3D> dirs, double[] stList, double margin)
             {
@@ -574,10 +607,17 @@ namespace ClientPlugin
                             continue;
                         }
 
+                        _lastClearFailKind = "";
+                        _lastClearFailDetail = "";
                         if (!IsShipShapeClear(droneGrid, shape, cams, estCenter, wantFwd, planetUp, margin,
                                 nearbyGrids, planet, useOpenSkyGround, checkVoxels, droneGrid.WorldMatrix.Right))
                         {
                             clrRej++;
+                            if (_lastClearFailKind == "grid") clrGrid++;
+                            else if (_lastClearFailKind == "gnd") clrGnd++;
+                            else if (_lastClearFailKind == "vox") clrVox++;
+                            if (sampleHit.Length == 0 && _lastClearFailDetail.Length > 0)
+                                sampleHit = $"{_lastClearFailKind}:{_lastClearFailDetail}";
                             continue;
                         }
 
@@ -596,10 +636,45 @@ namespace ClientPlugin
                 if (goalCandidates.Count == 0)
                     CollectGoalCandidates(honorAvoid: false, diagDirs, standoffsTight, tightMargin);
             }
+            if (goalCandidates.Count == 0)
+            {
+                double floorMargin = 0.20;
+                CollectGoalCandidates(honorAvoid: false, candidateDirs, standoffsTight, floorMargin);
+                if (goalCandidates.Count == 0)
+                    CollectGoalCandidates(honorAvoid: false, diagDirs, standoffsTight, floorMargin);
+            }
+            if (goalCandidates.Count == 0)
+            {
+                double[] standoffsInterior = { 1.5, 2.0, 2.5, 3.0 };
+                double interiorMargin = 0.25;
+                CollectGoalCandidates(honorAvoid: false, candidateDirs, standoffsInterior, interiorMargin);
+                if (goalCandidates.Count == 0)
+                    CollectGoalCandidates(honorAvoid: false, diagDirs, standoffsInterior, interiorMargin);
+            }
+            if (goalCandidates.Count == 0)
+            {
+                // 4.ª pasada: probar el vector vertical (+Y / -Y) y los 6 ejes rotando startFwd
+                // (0°, 90°, 180°, 270°) para orientar la cola lejos de paredes laterales como X=3.
+                double[] standoffsYaw = { 1.5, 2.0, 2.5, 3.0, 4.0 };
+                double yawMargin = 0.25;
+                Vector3D savedStartFwd = startFwd;
+                Vector3D[] yawAltDirs = { Vector3D.TransformNormal(savedStartFwd, MatrixD.CreateFromAxisAngle(planetUp, MathHelper.PiOver2)),
+                                          -savedStartFwd,
+                                          Vector3D.TransformNormal(savedStartFwd, MatrixD.CreateFromAxisAngle(planetUp, -MathHelper.PiOver2)) };
+                for (int yi = 0; yi < yawAltDirs.Length && goalCandidates.Count == 0; yi++)
+                {
+                    Vector3D alt = yawAltDirs[yi];
+                    if (alt.LengthSquared() < 0.01) continue;
+                    alt.Normalize();
+                    startFwd = alt;
+                    CollectGoalCandidates(honorAvoid: false, candidateDirs, standoffsYaw, yawMargin);
+                }
+                startFwd = savedStartFwd;
+            }
 
             if (goalCandidates.Count == 0)
             {
-                reason = $"no_clear_goal_pose(env={envTag}, pts={shape.SurfaceLocalPts.Count}, los={losRej}, clr={clrRej})";
+                reason = $"no_clear_goal_pose(env={envTag}, pts={shape.SurfaceLocalPts.Count}, los={losRej}, clr={clrRej}[g={clrGrid},s={clrGnd},v={clrVox},{sampleHit}])";
                 return false;
             }
 
@@ -783,7 +858,7 @@ namespace ClientPlugin
                 var sphere = new BoundingSphereD(shipCenter, Math.Max(22.0, droneGrid.PositionComp.LocalAABB.HalfExtents.Length() + 12.0));
                 var ents = new List<MyEntity>();
                 MyGamePruningStructure.GetAllTopMostEntitiesInSphere(ref sphere, ents);
-                guardState.GuardNearbyGrids = ents.OfType<MyCubeGrid>().Where(g => g != droneGrid).ToList();
+                guardState.GuardNearbyGrids = ents.OfType<MyCubeGrid>().Where(g => g != droneGrid && !g.IsPreview && g.Physics != null).ToList();
             }
 
             if (guardState.GuardNearbyGrids.Count == 0)
@@ -793,7 +868,9 @@ namespace ClientPlugin
             Vector3D moveDir = desiredVel / spd;
             double actualSpd = droneGrid.Physics != null ? droneGrid.Physics.LinearVelocity.Length() : 0.0;
             double refGuardSpd = Math.Max(actualSpd, Math.Min(spd, 12.0));
-            double lookAhead = MathHelper.Clamp(1.0 + refGuardSpd * 0.45 + (refGuardSpd * refGuardSpd) / 8.0, 1.2, 12.0);
+            double lookAhead = ((mode == "WELD" || mode == "GRIND") && flightState.InWorkInsertPhase && spd <= 1.2)
+                ? MathHelper.Clamp(0.20 + refGuardSpd * 0.10, 0.20, 0.45)
+                : MathHelper.Clamp(1.0 + refGuardSpd * 0.45 + (refGuardSpd * refGuardSpd) / 8.0, 1.2, 12.0);
             double[] probeFracs = lookAhead > 3.0 ? new[] { 0.35, 0.70, 1.00 } : new[] { 0.55, 1.00 };
 
             var shape = GetOrBuildShipShape(droneGrid);
@@ -814,7 +891,7 @@ namespace ClientPlugin
                     for (int g = 0; g < guardState.GuardNearbyGrids.Count; g++)
                     {
                         var ng = guardState.GuardNearbyGrids[g];
-                        if (ng == null || ng.Closed) continue;
+                        if (ng == null || ng.Closed || ng.IsPreview || ng.Physics == null) continue;
                         var cell = ng.WorldToGridInteger(samplePt);
                         if (ng.GetCubeBlock(cell) == null) continue;
 
@@ -832,6 +909,20 @@ namespace ClientPlugin
                             double ignoreR = ng.GridSizeEnum == VRage.Game.MyCubeSize.Large ? 2.1 : 0.7;
                             if (Vector3D.Distance(hitBlkWorld, workBlkPos.Value) <= ignoreR)
                                 continue;
+                            if ((mode == "WELD" || mode == "GRIND") && flightState.InWorkInsertPhase &&
+                                flightState.WorkInsertDir.HasValue && flightState.WorkInsertDir.Value.LengthSquared() > 0.1)
+                            {
+                                Vector3D insDir = Vector3D.Normalize(flightState.WorkInsertDir.Value);
+                                Vector3D deltaBlk = hitBlkWorld - workBlkPos.Value;
+                                double depth = Vector3D.Dot(deltaBlk, insDir);
+                                double minDepth = ng.GridSizeEnum == VRage.Game.MyCubeSize.Large ? -0.6 : -0.2;
+                                double blkStep = ng.GridSizeEnum == VRage.Game.MyCubeSize.Large ? 2.6 : 0.6;
+                                double shipRadW = droneGrid.PositionComp.LocalAABB.HalfExtents.Length();
+                                double latSq = (deltaBlk - insDir * depth).LengthSquared();
+                                double maxLat = Math.Max(ignoreR, shipRadW + blkStep);
+                                if (depth >= minDepth && latSq <= maxLat * maxLat)
+                                    continue;
+                            }
                         }
                         if (mode == "DOCK" && flightState.AuthorizedContactPos.HasValue)
                         {
@@ -938,7 +1029,7 @@ namespace ClientPlugin
             var searchSphere = new BoundingSphereD(boxCenter, boxRadius);
             var nearbyEnts = new List<MyEntity>();
             MyGamePruningStructure.GetAllTopMostEntitiesInSphere(ref searchSphere, nearbyEnts);
-            var nearbyGrids = nearbyEnts.OfType<MyCubeGrid>().Where(g => g != droneGrid).ToList();
+            var nearbyGrids = nearbyEnts.OfType<MyCubeGrid>().Where(g => g != droneGrid && !g.IsPreview && g.Physics != null).ToList();
 
             // Si no hay estructuras cercanas ni cuevas, no hace falta A*
             if (nearbyGrids.Count == 0 && !checkVoxels)
@@ -1109,6 +1200,33 @@ namespace ClientPlugin
             return true;
         }
 
+        private static VRage.Game.ModAPI.IMySlimBlock ResolveWorkSlimBlock(MyCubeGrid targetGrid, Vector3D blkPos)
+        {
+            if (targetGrid == null) return null;
+            var rootSlim = targetGrid.GetCubeBlock(targetGrid.WorldToGridInteger(blkPos));
+            if (rootSlim != null) return rootSlim;
+            var grp = MyCubeGridGroups.Static?.Mechanical?.GetGroup(targetGrid);
+            if (grp == null) return null;
+            foreach (var node in grp.Nodes)
+            {
+                var g = node.NodeData;
+                if (g == null || g == targetGrid || g.IsPreview) continue;
+                var s = g.GetCubeBlock(g.WorldToGridInteger(blkPos));
+                if (s != null) return s;
+            }
+            return null;
+        }
+
+        private int RegisterUnreachableSkip(Vector3I cell, DateTime nowUtc, bool isWeld)
+        {
+            var st = GetNavState(_currentFlightGridId);
+            int fc = (st.UnreachableFailCount.TryGetValue(cell, out int prev) ? prev : 0) + 1;
+            st.UnreachableFailCount[cell] = fc;
+            int skipSec = 86400; // omitido hasta nueva orden o hasta que progrese otro bloque
+            _skippedWorkBlocks[cell] = nowUtc.AddSeconds(skipSec);
+            return skipSec;
+        }
+
         private bool RouteToWorkBlock(
             MyCubeGrid droneGrid,
             MyCubeGrid targetGrid,
@@ -1117,18 +1235,24 @@ namespace ClientPlugin
             bool isWeld)
         {
             string modeTag = isWeld ? "WELD" : "GRIND";
+            bool posShifted = _activeNativeFlight != null &&
+                              _activeNativeFlight.WorkBlockPos.HasValue &&
+                              Vector3D.DistanceSquared(_activeNativeFlight.WorkBlockPos.Value, blkPos) > 0.1;
+            bool withinJitterCooldown = posShifted &&
+                                        _activeNativeFlight.Mode == modeTag &&
+                                        Vector3D.DistanceSquared(_activeNativeFlight.WorkBlockPos.Value, blkPos) <= 9.0 &&
+                                        (DateTime.UtcNow - _activeNativeFlight.StartedUtc).TotalSeconds < 1.5;
             bool targetChanged = _activeNativeFlight == null ||
                                  _activeNativeFlight.Mode != modeTag ||
                                  !_activeNativeFlight.WorkBlockPos.HasValue ||
-                                 Vector3D.DistanceSquared(_activeNativeFlight.WorkBlockPos.Value, blkPos) > 0.1;
+                                 (posShifted && !withinJitterCooldown);
 
             var activeCell = targetGrid.WorldToGridInteger(blkPos);
             if (!targetChanged)
             {
-                var slimNow = targetGrid.GetCubeBlock(activeCell);
-                if (slimNow != null)
+                var slimNow = ResolveWorkSlimBlock(targetGrid, blkPos);
                 {
-                    float curInt = slimNow.Integrity;
+                    float curInt = slimNow != null ? slimNow.Integrity : -1f;
                     var nowUtc = DateTime.UtcNow;
                     if (!_progressCell.HasValue || _progressCell.Value != activeCell)
                     {
@@ -1136,28 +1260,59 @@ namespace ClientPlugin
                         _progressIntegrity = curInt;
                         _progressSinceUtc = nowUtc;
                         _progressRetries = 0;
+                        GetNavState(_currentFlightGridId).CloseRangeTimerReset = false;
                     }
                     else
                     {
-                        bool progressed = isWeld ? (curInt > _progressIntegrity + 0.01f) : (curInt < _progressIntegrity - 0.01f);
+                        bool progressed = slimNow != null && (isWeld ? (curInt > _progressIntegrity + 0.01f) : (curInt < _progressIntegrity - 0.01f));
                         if (progressed)
                         {
                             _progressIntegrity = curInt;
                             _progressSinceUtc = nowUtc;
                             _progressRetries = 0;
+                            var progSt = GetNavState(_currentFlightGridId);
+                            progSt.CloseRangeTimerReset = false;
+                            progSt.UnreachableFailCount.Remove(activeCell);
+                            if (progSt.SkippedWorkBlocks.Count > 0)
+                            {
+                                progSt.SkippedWorkBlocks.Clear();
+                                progSt.UnreachableFailCount.Clear();
+                            }
                         }
                         else
                         {
                             double distToBlk = Vector3D.Distance(droneGrid.PositionComp.WorldAABB.Center, blkPos);
                             double shipSpd = droneGrid.Physics != null ? droneGrid.Physics.LinearVelocity.Length() : 0.0;
                             double noProgSec = (nowUtc - _progressSinceUtc).TotalSeconds;
-                            if ((int)(noProgSec * 10) % 20 == 0)
-                                Dbg($"[worknav-dbg] {modeTag} cell={activeCell} dist={distToBlk:0.0}m spd={shipSpd:0.00}m/s int={curInt:0.0} dt={noProgSec:0.0}s wp={_activeNativeFlight?.RouteIndex ?? -1}/{_activeNativeFlight?.RouteQueue?.Count ?? 0}");
-                            bool inTransit = distToBlk > 8.5 && shipSpd >= 0.35;
-                            if ((distToBlk <= 8.5 && shipSpd < 0.35 && noProgSec > 4.0) || (!inTransit && noProgSec > 8.0) || noProgSec > 40.0)
+                            var navDbgState = GetNavState(_currentFlightGridId);
+                            if ((nowUtc - navDbgState.LastWorkNavDbgUtc).TotalSeconds >= 2.5)
                             {
-                                _progressRetries++;
-                                if (_progressRetries == 1 && _activeNativeFlight?.WorkInsertDir != null)
+                                navDbgState.LastWorkNavDbgUtc = nowUtc;
+                                string slimTag = slimNow == null ? " slim=null" : "";
+                                Dbg($"[worknav-dbg] {modeTag} cell={activeCell} dist={distToBlk:0.0}m spd={shipSpd:0.00}m/s int={curInt:0.0} dt={noProgSec:0.0}s wp={_activeNativeFlight?.RouteIndex ?? -1}/{_activeNativeFlight?.RouteQueue?.Count ?? 0}{slimTag}");
+                            }
+                            bool inCloseRange = distToBlk <= 8.5 || (_activeNativeFlight != null && _activeNativeFlight.InWorkInsertPhase);
+                            if (inCloseRange && !GetNavState(_currentFlightGridId).CloseRangeTimerReset)
+                            {
+                                GetNavState(_currentFlightGridId).CloseRangeTimerReset = true;
+                                _progressSinceUtc = nowUtc;
+                                noProgSec = 0.0;
+                            }
+                            bool isMoving = shipSpd >= 0.35;
+                            double transitTimeoutSec = Math.Max(40.0, Math.Min(180.0, distToBlk / 1.5));
+                            double shipAngSpd = droneGrid.Physics != null ? droneGrid.Physics.AngularVelocity.Length() : 0.0;
+                            bool isRotatingToAlign = !isWeld && shipAngSpd >= 0.08 && noProgSec < 12.0;
+                            bool stallClose = inCloseRange && !isMoving && !isRotatingToAlign && noProgSec > 6.0;
+                            bool stallTransit = !inCloseRange && !isMoving && noProgSec > 10.0;
+                            bool timedOut = noProgSec > transitTimeoutSec;
+                            if (stallClose || stallTransit || timedOut)
+                            {
+                                string hardCellKey = $"{droneGrid.EntityId}:{targetGrid.EntityId}:{activeCell.X},{activeCell.Y},{activeCell.Z}:{(isWeld ? "W" : "G")}";
+                                _hardCellRetries.TryGetValue(hardCellKey, out int hardRetries);
+                                hardRetries++;
+                                _hardCellRetries[hardCellKey] = hardRetries;
+                                _progressRetries = Math.Max(_progressRetries + 1, hardRetries);
+                                if (_progressRetries <= 2 && _activeNativeFlight?.WorkInsertDir != null)
                                 {
                                     _avoidFaceNormal = -Vector3D.Normalize(_activeNativeFlight.WorkInsertDir.Value);
                                     _progressSinceUtc = nowUtc;
@@ -1178,22 +1333,24 @@ namespace ClientPlugin
                                     string dmgFlag = wFunc < wBlocks.Count ? $" DAÑADOS({wBlocks.Count - wFunc})" : "";
                                     Dbg($"[weld-diag] int={curInt:0.0} welders={wFunc}/{wBlocks.Count}(on={wOn}){dmgFlag} tipDist={tipD:0.00}m aimDot={aimDot:0.00} [{missDiag}]");
                                 }
-                                Dbg($"[worknav] {modeTag} sin progreso tras 4.0s (int={curInt:0.0}). Replanificando por otra cara.");
+                                Dbg($"[worknav] {modeTag} sin progreso tras {noProgSec:0.0}s (dist={distToBlk:0.0}m, spd={shipSpd:0.00}m/s, angSpd={shipAngSpd:0.00}, int={curInt:0.0}). Replanificando por otra cara.");
                                     StopNativeAi(droneGrid);
                                     targetChanged = true;
                                 }
                                 else
                                 {
-                                    _skippedWorkBlocks[activeCell] = nowUtc.AddSeconds(25);
+                                    int skipSec1 = RegisterUnreachableSkip(activeCell, nowUtc, isWeld);
+                                    int fc1 = GetNavState(_currentFlightGridId).UnreachableFailCount[activeCell];
                                     _progressCell = null;
                                     _avoidFaceNormal = null;
                                     _progressRetries = 0;
+                                    _hardCellRetries.Remove(hardCellKey);
                                     if (_mission != null)
                                     {
                                         if (isWeld) _mission.WeldSingleBlockPos = null;
                                         else _mission.GrindSingleBlockPos = null;
                                     }
-                                    Dbg($"[worknav] {modeTag} sin progreso tras 2 intentos. Omitiendo bloque 25s.");
+                                    Dbg($"[worknav] {modeTag} sin progreso tras 2 intentos. Omitiendo bloque {skipSec1}s (fallo #{fc1}).");
                                     StopNativeAi(droneGrid);
                                     return false;
                                 }
@@ -1207,10 +1364,11 @@ namespace ClientPlugin
             {
                 _avoidFaceNormal = null;
                 _progressCell = activeCell;
-                var slimInit = targetGrid.GetCubeBlock(activeCell);
+                var slimInit = ResolveWorkSlimBlock(targetGrid, blkPos);
                 _progressIntegrity = slimInit != null ? slimInit.Integrity : 0f;
                 _progressSinceUtc = DateTime.UtcNow;
                 _progressRetries = 0;
+                GetNavState(_currentFlightGridId).CloseRangeTimerReset = false;
             }
 
             var gridCell = targetGrid.WorldToGridInteger(blkPos);
@@ -1233,13 +1391,14 @@ namespace ClientPlugin
                 }
             }
 
-            _skippedWorkBlocks[gridCell] = DateTime.UtcNow.AddSeconds(25);
+            int skipSec2 = RegisterUnreachableSkip(gridCell, DateTime.UtcNow, isWeld);
+            int fc2 = GetNavState(_currentFlightGridId).UnreachableFailCount[gridCell];
             if (_mission != null)
             {
                 if (isWeld) _mission.WeldSingleBlockPos = null;
                 else _mission.GrindSingleBlockPos = null;
             }
-            Dbg($"[worknav] {modeTag} bloque omitido 25s ({planInfo}). Buscando otro bloque.");
+            Dbg($"[worknav] {modeTag} bloque omitido {skipSec2}s (fallo #{fc2}) ({planInfo}). Buscando otro bloque.");
             StopNativeAi(droneGrid);
             return false;
         }

@@ -1,136 +1,274 @@
 #!/usr/bin/env python3
 """
-upgrade_weld_batch_transfer.py
-En Plugin.Executor.cs (ExecuteTransferCargo), cuando la nave carga materiales
-desde la base (direction != "to_base") durante una misión de soldadura:
-- Resuelve la grilla objetivo de soldadura (_mission.WeldTargetGridId, o el
-  primer WELD_STEP pendiente en _mission.PendingStepJsons mapeado en _weldTargetMap,
-  o otherGrid si hay un WELD_STEP pendiente y otherGrid tiene bloques sin terminar).
-- Suma los componentes faltantes (slim.GetMissingComponents) de todos los bloques
-  sin terminar de esa grilla y resta lo que la nave ya lleva en su inventario.
-- Conserva primero el ítem pedido por el LLM (con al menos effectiveCount) y agrega
-  también los demás componentes faltantes del lote, dejando que
-  PullComponentsFromBaseToDrone recorte automáticamente al 85% de sustentación
-  (o al espacio disponible en contenedores/soldadores).
-- Si NO es una misión de soldadura, mantiene exactamente el comportamiento previo.
+fix_chat_ux.py
+Unifica y mejora los mensajes de chat del plugin SE-IA (estilo computadora de nave Star Trek):
+1) Plugin.Prompt.cs: ShowChat(msg, sender) con nombre de nave/base como emisor y
+   deduplicación automática de mensajes idénticos en ventana de 2.5 s.
+2) Plugin.cs: pasa result.targetGrid a ShowChat y limpia la frase fija "capitán".
+3) Plugin.Narrator.cs: ajusta NarratorSystemPrompt a estilo computadora de nave Star Trek
+   y limpia fallbacks con "capitán".
+4) Plugin.Executor.cs: elimina "Afirmativo, capitán." en éxitos rápidos de FormatAndShowResponse,
+   pasa el mensaje limpio, y corrige textos técnicos/mezcla de idioma.
+5) Plugin.Inventory.cs: convierte respuestas de gases e inventario en frases naturales
+   sin perder exactitud numérica.
 """
 import os
 import sys
 
-EXEC_PATH = "/home/eduardo/Programas/SE-IA/ClientPlugin/Plugin.Executor.cs"
-if len(sys.argv) > 1:
-    EXEC_PATH = sys.argv[1]
 
-if not os.path.isfile(EXEC_PATH):
-    print(f"ERROR: No existe el archivo: {EXEC_PATH}")
-    sys.exit(1)
+def _check_braces(src: str, path: str) -> tuple[int, int]:
+    o, c = src.count("{"), src.count("}")
+    assert o == c, f"Brace mismatch in {path}: open={o} close={c}"
+    return o, c
 
-with open(EXEC_PATH, "r", encoding="utf-8") as f:
-    src = f.read()
 
-old_block = (
-    "            // Respetar el count que pide el LLM. Si es 0 o negativo, usar 100 por defecto.\n"
-    "            int effectiveCount = count > 0 ? count : 100;\n"
-    "            var needed = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase) { [itemSubtype] = effectiveCount };\n"
-    "            int movedTypes = PullComponentsFromBaseToDrone(srcGrid, dstGrid, needed);"
-)
+def patch_prompt_cs(path: str) -> None:
+    with open(path, "r", encoding="utf-8") as f:
+        src = f.read()
 
-new_block = (
-    "            // Respetar el count que pide el LLM. Si es 0 o negativo, usar 100 por defecto.\n"
-    "            int effectiveCount = count > 0 ? count : 100;\n"
-    "            var needed = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase) { [itemSubtype] = effectiveCount };\n"
-    "\n"
-    "            // En misiones de soldadura (carga base -> nave), ampliar el pedido al déficit\n"
-    "            // agregado de los bloques sin terminar hasta el tope del 85% de sustentación.\n"
-    "            if (direction != \"to_base\" && !string.Equals(itemSubtype, \"ALL\", StringComparison.OrdinalIgnoreCase))\n"
-    "            {\n"
-    "                MyCubeGrid batchTargetGrid = null;\n"
-    "                if (_mission != null && _mission.WeldTargetGridId != 0)\n"
-    "                    batchTargetGrid = MyEntities.GetEntityById(_mission.WeldTargetGridId) as MyCubeGrid;\n"
-    "                bool hasPendingWeld = _mission != null && _mission.PendingStepJsons.Any(j => j != null && j.IndexOf(\"WELD_STEP\", StringComparison.OrdinalIgnoreCase) >= 0);\n"
-    "                if (batchTargetGrid == null && hasPendingWeld)\n"
-    "                {\n"
-    "                    foreach (var stepJson in _mission.PendingStepJsons)\n"
-    "                    {\n"
-    "                        if (stepJson == null || stepJson.IndexOf(\"WELD_STEP\", StringComparison.OrdinalIgnoreCase) < 0) continue;\n"
-    "                        string wTgt = (Extract(stepJson, \"target\") ?? \"\").Trim();\n"
-    "                        int dIdx = wTgt.IndexOf(\" - \", StringComparison.Ordinal);\n"
-    "                        if (dIdx > 0 && !_weldTargetMap.ContainsKey(wTgt)) wTgt = wTgt.Substring(0, dIdx).Trim();\n"
-    "                        if (!string.IsNullOrEmpty(wTgt) && _weldTargetMap.TryGetValue(wTgt, out var wInfo))\n"
-    "                        {\n"
-    "                            batchTargetGrid = MyEntities.GetEntityById(wInfo.GridId) as MyCubeGrid;\n"
-    "                            if (batchTargetGrid != null) break;\n"
-    "                        }\n"
-    "                    }\n"
-    "                    if (batchTargetGrid == null && otherGrid.GetBlocks().Any(b => !b.IsFullIntegrity))\n"
-    "                        batchTargetGrid = otherGrid;\n"
-    "                }\n"
-    "\n"
-    "                if (batchTargetGrid != null)\n"
-    "                {\n"
-    "                    var batchMissing = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);\n"
-    "                    var tmpMiss = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);\n"
-    "                    int unfinishedBlocks = 0;\n"
-    "                    foreach (var slim in batchTargetGrid.GetBlocks())\n"
-    "                    {\n"
-    "                        if (slim.IsFullIntegrity) continue;\n"
-    "                        tmpMiss.Clear();\n"
-    "                        slim.GetMissingComponents(tmpMiss);\n"
-    "                        if (tmpMiss.Count == 0) continue;\n"
-    "                        unfinishedBlocks++;\n"
-    "                        foreach (var mkv in tmpMiss)\n"
-    "                        {\n"
-    "                            if (batchMissing.TryGetValue(mkv.Key, out int curNeed))\n"
-    "                                batchMissing[mkv.Key] = curNeed + mkv.Value;\n"
-    "                            else\n"
-    "                                batchMissing[mkv.Key] = mkv.Value;\n"
-    "                        }\n"
-    "                    }\n"
-    "\n"
-    "                    if (batchMissing.Count > 0)\n"
-    "                    {\n"
-    "                        var shipInv = GetInventoryAggregate(droneGrid);\n"
-    "                        int addedTypes = 0;\n"
-    "                        int origReq = effectiveCount;\n"
-    "                        foreach (var mkv in batchMissing)\n"
-    "                        {\n"
-    "                            double onShip = shipInv.TryGetValue($\"MyObjectBuilder_Component/{mkv.Key}\", out var en) ? en.TotalAmount : 0;\n"
-    "                            int deficit = mkv.Value - (int)Math.Floor(onShip);\n"
-    "                            if (deficit <= 0) continue;\n"
-    "                            if (needed.TryGetValue(mkv.Key, out int existing))\n"
-    "                            {\n"
-    "                                if (deficit > existing)\n"
-    "                                {\n"
-    "                                    needed[mkv.Key] = deficit;\n"
-    "                                    if (string.Equals(mkv.Key, itemSubtype, StringComparison.OrdinalIgnoreCase))\n"
-    "                                        effectiveCount = deficit;\n"
-    "                                }\n"
-    "                            }\n"
-    "                            else\n"
-    "                            {\n"
-    "                                needed[mkv.Key] = deficit;\n"
-    "                                addedTypes++;\n"
-    "                            }\n"
-    "                        }\n"
-    "                        Dbg($\"[transfer] Lote soldadura '{batchTargetGrid.DisplayName}' ({unfinishedBlocks} bloques): {itemSubtype} {origReq}->{effectiveCount}, +{addedTypes} tipos extra (tope 85% sustentación).\");\n"
-    "                    }\n"
-    "                }\n"
-    "            }\n"
-    "\n"
-    "            int movedTypes = PullComponentsFromBaseToDrone(srcGrid, dstGrid, needed);"
-)
+    if "_lastChatDedupKey" in src:
+        print(f"Already patched: {path}")
+        return
 
-cnt = src.count(old_block)
-if cnt != 1:
-    print(f"ERROR: Se esperaba 1 coincidencia del bloque TRANSFER en {EXEC_PATH}, se encontraron {cnt}.")
-    sys.exit(1)
+    orig_o, orig_c = _check_braces(src, path)
 
-updated = src.replace(old_block, new_block, 1)
-if updated.count("{") != updated.count("}"):
-    print(f"ERROR: Desbalance de llaves tras el parche ({{={updated.count('{')}, }}={updated.count('}')}).")
-    sys.exit(1)
+    old_fn = """        private static void ShowChat(string msg)
+        {
+            try
+            {
+                if (MyAPIGateway.Utilities != null)
+                {
+                    string clean = (msg ?? "").Trim();
+                    if (clean.StartsWith("SeAI:", StringComparison.OrdinalIgnoreCase))
+                        clean = clean.Substring(5).Trim();
+                    if (clean.Length > 0)
+                        MyAPIGateway.Utilities.ShowMessage("SeAI", clean);
+                }
+            }
+            catch { }
+        }"""
 
-with open(EXEC_PATH, "w", encoding="utf-8") as f:
-    f.write(updated)
+    new_fn = """        private static readonly object _chatDedupLock = new object();
+        private static string _lastChatDedupKey = "";
+        private static DateTime _lastChatDedupUtc = DateTime.MinValue;
 
-print(f"OK: Carga por lote de soldadura aplicada en {EXEC_PATH} (llaves: {updated.count('{')}).")
+        private static void ShowChat(string msg, string sender = null)
+        {
+            try
+            {
+                if (MyAPIGateway.Utilities != null)
+                {
+                    string clean = (msg ?? "").Trim();
+                    if (clean.StartsWith("SeAI:", StringComparison.OrdinalIgnoreCase))
+                        clean = clean.Substring(5).Trim();
+                    if (clean.Length == 0) return;
+
+                    string shipName = string.IsNullOrWhiteSpace(sender) ? "SeAI" : sender.Trim();
+                    string dedupKey = shipName + "|" + clean.ToLowerInvariant();
+                    var now = DateTime.UtcNow;
+                    lock (_chatDedupLock)
+                    {
+                        if (dedupKey == _lastChatDedupKey && (now - _lastChatDedupUtc).TotalSeconds < 2.5)
+                            return;
+                        _lastChatDedupKey = dedupKey;
+                        _lastChatDedupUtc = now;
+                    }
+
+                    MyAPIGateway.Utilities.ShowMessage(shipName, clean);
+                }
+            }
+            catch { }
+        }"""
+
+    assert src.count(old_fn) == 1, f"old_fn match count={src.count(old_fn)}"
+    src = src.replace(old_fn, new_fn, 1)
+
+    new_o, new_c = _check_braces(src, path)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(src)
+    print(f"Patched OK: {path} (braces {orig_o}/{orig_c} -> {new_o}/{new_c})")
+
+
+def patch_plugin_cs(path: str) -> None:
+    with open(path, "r", encoding="utf-8") as f:
+        src = f.read()
+
+    if "ShowChat(result.text, result.targetGrid);" in src:
+        print(f"Already patched: {path}")
+        return
+
+    orig_o, orig_c = _check_braces(src, path)
+
+    old_deq = "                    if (!string.IsNullOrEmpty(result.text)) ShowChat(result.text);"
+    new_deq = "                    if (!string.IsNullOrEmpty(result.text)) ShowChat(result.text, result.targetGrid);"
+    assert src.count(old_deq) == 1, f"old_deq match count={src.count(old_deq)}"
+    src = src.replace(old_deq, new_deq, 1)
+
+    old_nogrid = 'ShowChat("No encontré ninguna grilla activa en rango, capitán.");'
+    new_nogrid = 'ShowChat("No hay ninguna nave o base activa dentro del alcance.");'
+    if src.count(old_nogrid) == 1:
+        src = src.replace(old_nogrid, new_nogrid, 1)
+
+    new_o, new_c = _check_braces(src, path)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(src)
+    print(f"Patched OK: {path} (braces {orig_o}/{orig_c} -> {new_o}/{new_c})")
+
+
+def patch_narrator_cs(path: str) -> None:
+    with open(path, "r", encoding="utf-8") as f:
+        src = f.read()
+
+    if "estilo computadora de nave Star Trek" in src:
+        print(f"Already patched: {path}")
+        return
+
+    orig_o, orig_c = _check_braces(src, path)
+
+    old_prompt = (
+        '            "Eres la IA táctica de a bordo de una nave/base en Space Engineers, con personalidad calma, analítica y precisa (estilo JARVIS). " +\n'
+        '            "Responde siempre en español natural, directo y útil (1 a 4 frases). Dirígete al jugador como \'capitán\'. " +'
+    )
+    new_prompt = (
+        '            "Eres la computadora de a bordo de una nave/base en Space Engineers (estilo computadora de nave Star Trek): serena, concisa, objetiva y natural. " +\n'
+        '            "Responde siempre en español natural (1 a 3 frases), sin muletillas repetitivas como \'Afirmativo, capitán\' ni tono de log técnico. " +'
+    )
+    assert src.count(old_prompt) == 1, f"old_prompt match count={src.count(old_prompt)}"
+    src = src.replace(old_prompt, new_prompt, 1)
+
+    old_fb = '                return $"Afirmativo, capitán. {rawResults.Replace("Completado: ", "").Replace(" | Errores: ", ". Atención: ")}.";'
+    new_fb = '                return $"{rawResults.Replace("Completado: ", "").Replace(" | Errores: ", ". Atención: ")}.";'
+    if src.count(old_fb) == 1:
+        src = src.replace(old_fb, new_fb, 1)
+
+    old_chat_fb = '                return "Sistemas operativos, capitán, aunque mis módulos de comunicación presentan interferencias.";'
+    new_chat_fb = '                return "Sistemas operativos, pero no fue posible generar una respuesta en este momento.";'
+    if src.count(old_chat_fb) == 1:
+        src = src.replace(old_chat_fb, new_chat_fb, 1)
+
+    new_o, new_c = _check_braces(src, path)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(src)
+    print(f"Patched OK: {path} (braces {orig_o}/{orig_c} -> {new_o}/{new_c})")
+
+
+def patch_executor_cs(path: str) -> None:
+    with open(path, "r", encoding="utf-8") as f:
+        src = f.read()
+
+    if "No se encontró la estructura objetivo." in src:
+        print(f"Already patched: {path}")
+        return
+
+    orig_o, orig_c = _check_braces(src, path)
+
+    old_quick = """                string quick = oks.Count == 1
+                    ? $"Afirmativo, capitán. {oks[0]}."
+                    : $"Afirmativo, capitán: {string.Join("; ", oks.Take(4))}{(oks.Count > 4 ? $" y {oks.Count - 4} más" : "")}.";"""
+    new_quick = """                string quick = oks.Count == 1
+                    ? $"{oks[0].TrimEnd('.')}."
+                    : $"{string.Join(". ", oks.Take(4).Select(s => s.TrimEnd('.')))}{(oks.Count > 4 ? $" y {oks.Count - 4} operaciones más" : "")}.";"""
+    assert src.count(old_quick) == 1, f"old_quick match count={src.count(old_quick)}"
+    src = src.replace(old_quick, new_quick, 1)
+
+    old_err = '_outputQueue.Enqueue(("Error al procesar la consulta, capitán.", null));'
+    new_err = '_outputQueue.Enqueue(("No fue posible procesar la consulta.", null));'
+    if src.count(old_err) == 1:
+        src = src.replace(old_err, new_err, 1)
+
+    old_grid = 'ShowChat("No se encontró la grid objetivo");'
+    new_grid = 'ShowChat("No se encontró la estructura objetivo.");'
+    assert src.count(old_grid) == 1, f"old_grid match count={src.count(old_grid)}"
+    src = src.replace(old_grid, new_grid, 1)
+
+    new_o, new_c = _check_braces(src, path)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(src)
+    print(f"Patched OK: {path} (braces {orig_o}/{orig_c} -> {new_o}/{new_c})")
+
+
+def patch_inventory_cs(path: str) -> None:
+    with open(path, "r", encoding="utf-8") as f:
+        src = f.read()
+
+    if "Reservas de {gas} al" in src:
+        print(f"Already patched: {path}")
+        return
+
+    orig_o, orig_c = _check_braces(src, path)
+
+    old_gas = '            return $"{gas}: {pct:0}% de capacidad total{detail}";'
+    new_gas = '            return $"Reservas de {gas} al {pct:0}% de capacidad{detail}.";'
+    assert src.count(old_gas) == 1, f"old_gas match count={src.count(old_gas)}"
+    src = src.replace(old_gas, new_gas, 1)
+
+    old_inv = """            var sb = new StringBuilder();
+            if (top.Count == 1)
+            {
+                var it = top[0].item;
+                sb.Append($"{it.DisplayName}: {FormatAmount(it.TotalAmount)}");
+                if (it.PerContainer.Count > 1)
+                {
+                    var topContainers = it.PerContainer.OrderByDescending(c => c.amount).Take(3);
+                    sb.Append(" (");
+                    sb.Append(string.Join(", ", topContainers.Select(c => $"{c.containerName}: {FormatAmount(c.amount)}")));
+                    if (it.PerContainer.Count > 3) sb.Append($", +{it.PerContainer.Count - 3} más");
+                    sb.Append(")");
+                }
+            }
+            else
+            {
+                sb.Append("Encontré varios ítems: ");
+                sb.Append(string.Join("; ", top.Select(t => $"{t.item.DisplayName}: {FormatAmount(t.item.TotalAmount)}")));
+            }
+            return sb.ToString();"""
+
+    new_inv = """            var sb = new StringBuilder();
+            if (top.Count == 1)
+            {
+                var it = top[0].item;
+                sb.Append($"Hay {FormatAmount(it.TotalAmount)} de {it.DisplayName} disponibles");
+                if (it.PerContainer.Count > 1)
+                {
+                    var topContainers = it.PerContainer.OrderByDescending(c => c.amount).Take(3);
+                    sb.Append(", distribuidos en ");
+                    sb.Append(string.Join(", ", topContainers.Select(c => $"{c.containerName} ({FormatAmount(c.amount)})")));
+                    if (it.PerContainer.Count > 3) sb.Append($" y {it.PerContainer.Count - 3} contenedores más");
+                }
+                else if (it.PerContainer.Count == 1)
+                {
+                    sb.Append($" en {it.PerContainer[0].containerName}");
+                }
+                sb.Append(".");
+            }
+            else
+            {
+                sb.Append("En el inventario hay ");
+                sb.Append(string.Join(", ", top.Select(t => $"{FormatAmount(t.item.TotalAmount)} de {t.item.DisplayName}")));
+                sb.Append(".");
+            }
+            return sb.ToString();"""
+
+    assert src.count(old_inv) == 1, f"old_inv match count={src.count(old_inv)}"
+    src = src.replace(old_inv, new_inv, 1)
+
+    new_o, new_c = _check_braces(src, path)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(src)
+    print(f"Patched OK: {path} (braces {orig_o}/{orig_c} -> {new_o}/{new_c})")
+
+
+if __name__ == "__main__":
+    base = sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(os.path.abspath(__file__))
+    for name, fn in [
+        ("Plugin.Prompt.cs", patch_prompt_cs),
+        ("Plugin.cs", patch_plugin_cs),
+        ("Plugin.Narrator.cs", patch_narrator_cs),
+        ("Plugin.Executor.cs", patch_executor_cs),
+        ("Plugin.Inventory.cs", patch_inventory_cs),
+    ]:
+        p = os.path.join(base, name)
+        if not os.path.isfile(p):
+            print(f"ERROR: no se encontró {p}", file=sys.stderr)
+            sys.exit(1)
+        fn(p)

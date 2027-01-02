@@ -21,7 +21,7 @@ namespace ClientPlugin
         private readonly ConcurrentDictionary<string, long> _blockCodeToId = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, long> _blockNameToId = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, (long entityId, string name)> _trackableEntityMap = new(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<long, string> _autoModeByGrid = new();
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<long, string> _autoModeByGrid = new();
         private string _currentAutoMode
         {
             get
@@ -219,7 +219,8 @@ namespace ClientPlugin
             }
 
             var sb = new StringBuilder();
-            sb.AppendLine(BuildGridSummary(allBlocks));
+            try { sb.AppendLine(BuildGridSummary(allBlocks)); }
+            catch (Exception ex) { Dbg($"[context] BuildGridSummary ERROR: {ex.GetType().Name}: {ex.Message}"); sb.AppendLine("GridSummary [Error]"); }
 
             var groups = GetGridGroups(grid);
             if (groups.Count > 0)
@@ -312,10 +313,10 @@ namespace ClientPlugin
             if (!string.IsNullOrEmpty(dockContext))
                 sb.Append(dockContext);
 
-            AppendSignalsContext(sb, grid, searchTerms);
-            AppendGrindTargetsContext(sb, grid, searchTerms);
-            AppendTacticalThreatsContext(sb, grid);
-            AppendTrackableEntitiesContext(sb, grid);
+            try { AppendSignalsContext(sb, grid, searchTerms); } catch (Exception ex) { Dbg($"[context] AppendSignalsContext ERROR: {ex.GetType().Name}: {ex.Message}"); }
+            try { AppendGrindTargetsContext(sb, grid, searchTerms); } catch (Exception ex) { Dbg($"[context] AppendGrindTargetsContext ERROR: {ex.GetType().Name}: {ex.Message}"); }
+            try { AppendTacticalThreatsContext(sb, grid); } catch (Exception ex) { Dbg($"[context] AppendTacticalThreatsContext ERROR: {ex.GetType().Name}: {ex.Message}"); }
+            try { AppendTrackableEntitiesContext(sb, grid); } catch (Exception ex) { Dbg($"[context] AppendTrackableEntitiesContext ERROR: {ex.GetType().Name}: {ex.Message}"); }
 
             string transferContext = BuildTransferContext(grid);
             if (!string.IsNullOrEmpty(transferContext))
@@ -853,7 +854,9 @@ namespace ClientPlugin
 
         private string GetCompactBlockState(MyCubeBlock b, string subtype)
         {
-            string baseState = GetBaseBlockState(b, subtype);
+            string baseState = "Block";
+            try { baseState = GetBaseBlockState(b, subtype); }
+            catch (Exception ex) { Dbg($"[context] GetBaseBlockState ERROR: {ex.GetType().Name}: {ex.Message}"); }
             try
             {
                 // Solo añadir Fill a contenedores de carga y bloques con inventario grande

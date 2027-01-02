@@ -33,7 +33,7 @@ namespace ClientPlugin
 
         private static string GetAction(string json)
         {
-            var idx = json.IndexOf("\"action\"", StringComparison.Ordinal);
+            var idx = json.IndexOf("\"action\"", StringComparison.OrdinalIgnoreCase);
             if (idx < 0) return null;
             var colon = json.IndexOf(':', idx);
             if (colon < 0) return null;
@@ -47,7 +47,7 @@ namespace ClientPlugin
 
         private static string Extract(string json, string key)
         {
-            var idx = json.IndexOf($"\"{key}\"", StringComparison.Ordinal);
+            var idx = json.IndexOf($"\"{key}\"", StringComparison.OrdinalIgnoreCase);
             if (idx < 0) return "0";
             var colon = json.IndexOf(':', idx);
             if (colon < 0) return "0";
@@ -59,9 +59,20 @@ namespace ClientPlugin
             if (json[start] == '"')
             {
                 start++;
-                int end = json.IndexOf('"', start);
-                return end > start ? json.Substring(start, end - start) : "";
+                int end = start;
+                while (end < json.Length)
+                {
+                    if (json[end] == '\\' && end + 1 < json.Length) { end += 2; continue; }
+                    if (json[end] == '"') break;
+                    end++;
+                }
+                string rawStr = end > start ? json.Substring(start, end - start) : "";
+                return rawStr.Replace("\\\"", "\"").Replace("\\\\", "\\").Replace("\\n", "\n").Replace("\\t", "\t");
             }
+
+            if (start + 4 <= json.Length && json.Substring(start, 4) == "true") return "true";
+            if (start + 5 <= json.Length && json.Substring(start, 5) == "false") return "false";
+            if (start + 4 <= json.Length && json.Substring(start, 4) == "null") return "";
 
             int numEnd = start;
             while (numEnd < json.Length &&
@@ -566,7 +577,7 @@ namespace ClientPlugin
             var result = new List<string>();
             if (string.IsNullOrEmpty(json)) return result;
 
-            var idx = json.IndexOf($"\"{key}\"", StringComparison.Ordinal);
+            var idx = json.IndexOf($"\"{key}\"", StringComparison.OrdinalIgnoreCase);
             if (idx < 0) return result;
             var colon = json.IndexOf(':', idx);
             if (colon < 0) return result;

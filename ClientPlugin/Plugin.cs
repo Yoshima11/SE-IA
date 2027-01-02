@@ -39,7 +39,7 @@ namespace ClientPlugin
         private readonly ConcurrentQueue<(string text, string targetGrid)> _outputQueue = new();
         private readonly ConcurrentQueue<(string planJson, string orderText, string targetGrid, int step, string observations)> _planQueue = new();
 
-        private bool _inferenceBusy;
+        private volatile bool _inferenceBusy;
         private bool _chatSubscribed;
         private bool _dumped;
         private readonly Dictionary<long, Sandbox.ModAPI.Ingame.IMyProgrammableBlock> _pbByGrid = new();
@@ -117,6 +117,30 @@ namespace ClientPlugin
             order = order.Trim();
             if (order.Length == 0) return;
 
+            var shipMatches = System.Text.RegularExpressions.Regex.Matches(order, @"(?<!\S)@([^\s,;:]+)");
+            if (shipMatches.Count >= 2)
+            {
+                int enqueued = 0;
+                for (int i = 0; i < shipMatches.Count; i++)
+                {
+                    var m = shipMatches[i];
+                    string segTarget = m.Groups[1].Value.Trim();
+                    int textStart = m.Index + m.Length;
+                    int textEnd = (i + 1 < shipMatches.Count) ? shipMatches[i + 1].Index : order.Length;
+                    string segText = order.Substring(textStart, textEnd - textStart).Trim();
+                    segText = System.Text.RegularExpressions.Regex.Replace(
+                        segText,
+                        @"(?:[,;:.\s]+\b(?:y|e|luego|despues|despu\u00e9s|ademas|adem\u00e1s|and|then)\b|[,;:\s]+)+$",
+                        "",
+                        System.Text.RegularExpressions.RegexOptions.IgnoreCase).Trim();
+                    if (segText.Length == 0) continue;
+                    _inputQueue.Enqueue(new Order { Text = segText, TargetGrid = segTarget });
+                    enqueued++;
+                    Dbg($"Orden[{enqueued}/{shipMatches.Count}]: \"{segText}\" @{segTarget}");
+                }
+                if (enqueued > 0) return;
+            }
+
             string targetGrid = null;
             if (order.StartsWith("@"))
             {
@@ -145,7 +169,7 @@ namespace ClientPlugin
             if (!_ready) return;
             if (MyAPIGateway.Session == null)
             {
-                if (_activeFlights.Count > 0 || _missionsByGrid.Count > 0) StopAllActiveAi();
+                if (_activeFlights.Count > 0 || _missionsByGrid.Count > 0 || _combatStates.Count > 0) { StopAllActiveAi(); _combatStates.Clear(); }
                 return;
             }
             if (MyAPIGateway.Input == null) return;
@@ -158,6 +182,7 @@ namespace ClientPlugin
             {
                 PollStateFromLastPb();
                 ProcessNativeAiFlightMonitor();
+                TickAllCombatShips60Hz();
                 ProcessActiveSequences();
                 ProcessActiveMission();
                 CheckGridAlerts();
@@ -224,7 +249,7 @@ namespace ClientPlugin
                     {
                         if (grid == null)
                         {
-                            ShowChat("No encontré ninguna grilla activa en rango, capitán.");
+                            ShowChat("No hay ninguna nave o base activa dentro del alcance.");
                         }
                         else
                         {
@@ -315,7 +340,7 @@ namespace ClientPlugin
 
                 while (_outputQueue.TryDequeue(out var result))
                 {
-                    if (!string.IsNullOrEmpty(result.text)) ShowChat(result.text);
+                    if (!string.IsNullOrEmpty(result.text)) ShowChat(result.text, result.targetGrid);
                 }
             }
             catch (Exception ex) { Dbg("ERROR Update: " + ex.GetType().Name + ": " + ex.Message); }

@@ -173,9 +173,6 @@ namespace ClientPlugin
 
             try
             {
-                Thread.CurrentThread.Priority = ThreadPriority.BelowNormal;
-                GC.Collect();
-                GC.WaitForPendingFinalizers();
                 var executor = new StatelessExecutor(_llamaModel, _modelParams);
                 string promptToRun = $"<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{user}\n/no_think<|im_end|>\n<|im_start|>assistant\n";
 
@@ -187,14 +184,14 @@ namespace ClientPlugin
                     {
                         Temperature = 0.65f,
                         TopP = 0.9f
-                    }
+                    },
+                    OverflowStrategy = ContextOverflowStrategy.TruncateAndReprefill
                 };
 
                 var sb = new StringBuilder();
                 await foreach (var piece in executor.InferAsync(promptToRun, inferenceParams))
                 {
                     sb.Append(piece);
-                    await Task.Delay(5);
                 }
 
                 return StripThinkBlocks(sb.ToString());
@@ -222,9 +219,6 @@ namespace ClientPlugin
             var sw = Stopwatch.StartNew();
             try
             {
-                Thread.CurrentThread.Priority = ThreadPriority.BelowNormal;
-                GC.Collect();
-                GC.WaitForPendingFinalizers();
                 var executor = new StatelessExecutor(_llamaModel, _modelParams);
                 string promptToRun = $"<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{user}\n/no_think<|im_end|>\n<|im_start|>assistant\n";
 
@@ -249,9 +243,11 @@ namespace ClientPlugin
                 {
                     sb.Append(piece);
                     tokenCount++;
-                    string currentClean = StripThinkBlocks(sb.ToString());
-                    if (IsJsonComplete(currentClean)) break;
-                    await Task.Delay(5);
+                    if (piece.IndexOf(']') >= 0)
+                    {
+                        string currentClean = StripThinkBlocks(sb.ToString());
+                        if (IsJsonComplete(currentClean)) break;
+                    }
                 }
 
                 sw.Stop();
@@ -276,14 +272,20 @@ namespace ClientPlugin
         {
             int brace = 0, bracket = 0;
             bool seenOpen = false;
+            bool inString = false;
+            bool escape = false;
             foreach (char c in text)
             {
+                if (escape) { escape = false; continue; }
+                if (c == '\\' && inString) { escape = true; continue; }
+                if (c == '"') { inString = !inString; continue; }
+                if (inString) continue;
                 if (c == '{') { brace++; seenOpen = true; }
                 else if (c == '}') brace--;
                 else if (c == '[') { bracket++; seenOpen = true; }
                 else if (c == ']') bracket--;
             }
-            return seenOpen && brace == 0 && bracket == 0;
+            return seenOpen && !inString && brace == 0 && bracket == 0;
         }
 
         private static string StripThinkBlocks(string text)

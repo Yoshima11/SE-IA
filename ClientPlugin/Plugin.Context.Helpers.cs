@@ -281,7 +281,8 @@ namespace ClientPlugin
                 }
             }
 
-            var firstBlock = allBlocks[0];
+            var firstBlock = allBlocks.FirstOrDefault(x => x != null);
+            if (firstBlock == null) return "GridSummary [Empty]";
             var pos = firstBlock.CubeGrid?.WorldMatrix.Translation ?? VRageMath.Vector3D.Zero;
             var grav = Sandbox.Game.GameSystems.MyGravityProviderSystem.CalculateNaturalGravityInPoint(pos);
             double gravMag = grav.Length();
@@ -298,7 +299,7 @@ namespace ClientPlugin
 
             double spd = 0;
             var shipCtrl = allBlocks.OfType<IMyShipController>().FirstOrDefault();
-            if (shipCtrl != null)
+            if (shipCtrl?.CubeGrid is MyCubeGrid scg && scg.Physics != null)
                 spd = shipCtrl.GetShipVelocities().LinearVelocity.Length();
 
             var parts = new List<string>();
@@ -334,7 +335,7 @@ namespace ClientPlugin
                 foreach (var ent in nearby)
                 {
                     if (!(ent is MyCubeGrid other)) continue;
-                    if (other == firstBlock.CubeGrid) continue;
+                    if (other == firstBlock.CubeGrid || other.IsPreview || other.Physics == null) continue;
                     if (MyCubeGridGroups.Static?.Mechanical?.GetGroup(firstBlock.CubeGrid)?.Nodes.Any(n => n.NodeData == other) == true)
                         continue;
                     if (IsDockedViaConnector(firstBlock.CubeGrid, other)) continue;
@@ -386,14 +387,58 @@ namespace ClientPlugin
                 _weldTargetMap.Clear();
                 var shipPos = grid.WorldMatrix.Translation;
 
+                var nearbyWeldGrids = new List<MyCubeGrid>();
+                var droneMechGrp = MyCubeGridGroups.Static?.Mechanical?.GetGroup(grid);
                 foreach (var ent in MyEntities.GetEntities())
                 {
-                    if (!(ent is MyCubeGrid other) || other == grid) continue;
-                    if (MyCubeGridGroups.Static?.Mechanical?.GetGroup(grid)?.Nodes.Any(n => n.NodeData == other) == true)
-                        continue;
+                    if (!(ent is MyCubeGrid other) || other == grid || other.IsPreview || other.Physics == null) continue;
+                    if (droneMechGrp?.Nodes.Any(n => n.NodeData == other) == true) continue;
+                    if (VRageMath.Vector3D.Distance(shipPos, other.WorldMatrix.Translation) > 1500.0) continue;
+                    nearbyWeldGrids.Add(other);
+                }
 
-                    double dGrid = VRageMath.Vector3D.Distance(shipPos, other.WorldMatrix.Translation);
-                    if (dGrid > 1500.0) continue;
+                // 1) Primero reservar hasta 8 slots para bloques proyectados (CanBuild == OK)
+                int projAdded = 0;
+                foreach (var other in nearbyWeldGrids)
+                {
+                    if (projAdded >= 8) break;
+                    foreach (var fb in other.GetFatBlocks<MyCubeBlock>())
+                    {
+                        if (!(fb is Sandbox.ModAPI.IMyProjector proj) || !proj.IsFunctional || !proj.Enabled) continue;
+                        var pGrid = proj.ProjectedGrid;
+                        if (pGrid == null) continue;
+                        var pBlocks = new List<VRage.Game.ModAPI.IMySlimBlock>();
+                        pGrid.GetBlocks(pBlocks);
+                        foreach (var pSlim in pBlocks)
+                        {
+                            if (projAdded >= 8) break;
+                            if (proj.CanBuild(pSlim, true) != Sandbox.ModAPI.BuildCheckResult.OK) continue;
+                            var wpPos = pGrid.GridIntegerToWorld(pSlim.Position);
+                            var rootCell = other.WorldToGridInteger(wpPos);
+                            string pCode = $"WP{(Math.Abs(pSlim.Position.X * 73 + pSlim.Position.Y * 31 + pSlim.Position.Z * 17)) % 900 + 100}";
+                            if (_weldTargetMap.ContainsKey(pCode)) continue;
+                            string pLbl = "[PROJ] " + (pSlim.BlockDefinition?.DisplayNameText ?? pSlim.BlockDefinition?.Id.SubtypeName ?? "Bloque");
+                            var pMiss = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                            pSlim.GetMissingComponents(pMiss);
+                            _weldTargetMap[pCode] = new WeldTargetInfo
+                            {
+                                Code = pCode,
+                                BlockLabel = pLbl,
+                                GridName = other.DisplayName,
+                                GridId = other.EntityId,
+                                Distance = VRageMath.Vector3D.Distance(shipPos, wpPos),
+                                Integrity = 0f,
+                                Missing = pMiss,
+                                GridPos = rootCell
+                            };
+                            projAdded++;
+                        }
+                    }
+                }
+
+                // 2) Completar hasta 15 targets con bloques reales incompletos
+                foreach (var other in nearbyWeldGrids)
+                {
 
                     foreach (VRage.Game.ModAPI.IMySlimBlock slim in other.GetBlocks())
                     {
@@ -421,6 +466,42 @@ namespace ClientPlugin
                             GridPos = slim.Position
                         };
                         if (_weldTargetMap.Count >= 15) break;
+                    }
+                    if (_weldTargetMap.Count < 15)
+                    {
+                        var projBlocks = new List<VRage.Game.ModAPI.IMySlimBlock>();
+                        foreach (var pb in other.GetFatBlocks<MyCubeBlock>())
+                        {
+                            if (!(pb is Sandbox.ModAPI.IMyProjector proj) || !proj.IsWorking || proj.ProjectedGrid == null) continue;
+                            projBlocks.Clear();
+                            proj.ProjectedGrid.GetBlocks(projBlocks);
+                            foreach (var pSlim in projBlocks)
+                            {
+                                if (pSlim == null) continue;
+                                if (proj.CanBuild(pSlim, true) != Sandbox.ModAPI.BuildCheckResult.OK) continue;
+                                var pMissing = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                                var pDef = pSlim.BlockDefinition as Sandbox.Definitions.MyCubeBlockDefinition;
+                                if (pDef?.Components != null && pDef.Components.Length > 0 && pDef.Components[0]?.Definition != null)
+                                    pMissing[pDef.Components[0].Definition.Id.SubtypeName] = pDef.Components[0].Count;
+                                string pCode = $"WP{Math.Abs((pSlim.Position.GetHashCode() ^ (int)(other.EntityId & 0xFFFF)) % 1000)}";
+                                if (_weldTargetMap.ContainsKey(pCode)) continue;
+                                string pLabel = pDef?.DisplayNameText ?? pSlim.BlockDefinition?.Id.SubtypeName ?? "Proyectado";
+                                double pDist = VRageMath.Vector3D.Distance(shipPos, proj.ProjectedGrid.GridIntegerToWorld(pSlim.Position));
+                                _weldTargetMap[pCode] = new WeldTargetInfo
+                                {
+                                    Code = pCode,
+                                    BlockLabel = $"[PROJ] {pLabel}",
+                                    GridName = other.DisplayName,
+                                    GridId = other.EntityId,
+                                    Distance = pDist,
+                                    Integrity = 0f,
+                                    Missing = pMissing,
+                                    GridPos = pSlim.Position
+                                };
+                                if (_weldTargetMap.Count >= 15) break;
+                            }
+                            if (_weldTargetMap.Count >= 15) break;
+                        }
                     }
                     if (_weldTargetMap.Count >= 15) break;
                 }
@@ -489,7 +570,11 @@ namespace ClientPlugin
                 }
                 return sb.ToString();
             }
-            catch { return ""; }
+            catch (Exception ex)
+            {
+                Dbg($"[context] BuildWeldTargetsContext ERROR: {ex.GetType().Name}: {ex.Message}");
+                return "";
+            }
         }
 
         private string BuildDockableConnectorsContext(MyCubeGrid grid, string order)

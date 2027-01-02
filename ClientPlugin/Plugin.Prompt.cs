@@ -16,7 +16,6 @@ namespace ClientPlugin
             ["Trigger"]        = "IMyTimerBlock",
             ["Connect"]        = "IMyShipConnector",
             ["Disconnect"]     = "IMyShipConnector",
-            ["SwitchLock"]     = "IMyTerminalBlock",
             ["OpenDoor"]       = "IMyDoor",
             ["CloseDoor"]      = "IMyDoor",
             ["Open"]           = "IMyDoor",
@@ -84,13 +83,36 @@ namespace ClientPlugin
             ["marrón"] = "0.6,0.4,0.2",
         };
 
+        private static readonly object _dbgLock = new object();
+        private static System.IO.StreamWriter _dbgWriter;
+        private static DateTime _dbgLastFlushUtc = DateTime.MinValue;
+
         private static void Dbg(string msg)
         {
-            try { File.AppendAllText(DebugLog, $"{DateTime.Now:HH:mm:ss.fff} {msg}\n"); } catch { }
-            MyLog.Default.WriteLineAndConsole("SeAiController: " + msg);
+            try
+            {
+                lock (_dbgLock)
+                {
+                    if (_dbgWriter == null)
+                        _dbgWriter = new System.IO.StreamWriter(DebugLog, append: true) { AutoFlush = false };
+                    _dbgWriter.WriteLine($"{DateTime.Now:HH:mm:ss.fff} {msg}");
+                    var nowUtc = DateTime.UtcNow;
+                    if ((nowUtc - _dbgLastFlushUtc).TotalMilliseconds >= 250)
+                    {
+                        _dbgWriter.Flush();
+                        _dbgLastFlushUtc = nowUtc;
+                    }
+                }
+            }
+            catch { }
+            try { MyLog.Default.WriteLineAndConsole("SeAiController: " + msg); } catch { }
         }
 
-        private static void ShowChat(string msg)
+        private static readonly object _chatDedupLock = new object();
+        private static string _lastChatDedupKey = "";
+        private static DateTime _lastChatDedupUtc = DateTime.MinValue;
+
+        private static void ShowChat(string msg, string sender = null)
         {
             try
             {
@@ -99,8 +121,20 @@ namespace ClientPlugin
                     string clean = (msg ?? "").Trim();
                     if (clean.StartsWith("SeAI:", StringComparison.OrdinalIgnoreCase))
                         clean = clean.Substring(5).Trim();
-                    if (clean.Length > 0)
-                        MyAPIGateway.Utilities.ShowMessage("SeAI", clean);
+                    if (clean.Length == 0) return;
+
+                    string shipName = string.IsNullOrWhiteSpace(sender) ? "SeAI" : sender.Trim();
+                    string dedupKey = shipName + "|" + clean.ToLowerInvariant();
+                    var now = DateTime.UtcNow;
+                    lock (_chatDedupLock)
+                    {
+                        if (dedupKey == _lastChatDedupKey && (now - _lastChatDedupUtc).TotalSeconds < 2.5)
+                            return;
+                        _lastChatDedupKey = dedupKey;
+                        _lastChatDedupUtc = now;
+                    }
+
+                    MyAPIGateway.Utilities.ShowMessage(shipName, clean);
                 }
             }
             catch { }

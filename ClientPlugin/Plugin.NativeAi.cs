@@ -48,14 +48,19 @@ namespace ClientPlugin
             public bool InWorkInsertPhase;
             public DateTime? StuckSinceUtc;
             public int UnstuckCount;
+            public int DockRerouteCount = 0;
+            public bool AllowEscapeBypass = false;
+            public DateTime LastEscapeBypassUtc;
+            public readonly HashSet<long> TriedDockConnectorIds = new HashSet<long>();
             public List<Vector3D> SafeBreadcrumbs = new();
             public DateTime LastOrbitTelUtc;
             public DateTime LastLidarLogUtc;
             public DateTime LastJumpTryUtc;
             public bool JumpRequested;
+            public DateTime LastWatchdogHbUtc;
         }
 
-        private readonly Dictionary<long, ActiveNativeFlight> _activeFlights = new();
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<long, ActiveNativeFlight> _activeFlights = new();
         private long _currentFlightGridId;
 
         private ActiveNativeFlight _activeNativeFlight
@@ -142,6 +147,21 @@ namespace ClientPlugin
             }
         }
 
+        private static void SendWatchdogHeartbeat(List<MyCubeBlock> blocks, string arg)
+        {
+            if (blocks == null) return;
+            foreach (var pb in blocks.OfType<Sandbox.ModAPI.Ingame.IMyProgrammableBlock>())
+            {
+                if (pb == null || !pb.IsFunctional) continue;
+                string name = pb.CustomName ?? "";
+                if (name.IndexOf("[AI_CTRL]", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    pb.TryRun(arg);
+                    break;
+                }
+            }
+        }
+
         private static void ReleaseManualFlightOverrides(List<MyCubeBlock> blocks, bool enableDampeners = true)
         {
             foreach (var g in blocks.OfType<Sandbox.ModAPI.IMyGyro>())
@@ -150,12 +170,16 @@ namespace ClientPlugin
                 g.Pitch = 0f; g.Yaw = 0f; g.Roll = 0f;
             }
             foreach (var t in blocks.OfType<Sandbox.ModAPI.IMyThrust>())
+            {
                 t.ThrustOverride = 0f;
+                t.ThrustOverridePercentage = 0f;
+            }
             if (enableDampeners)
             {
                 foreach (var c in blocks.OfType<Sandbox.ModAPI.IMyShipController>().Where(c => c.IsFunctional))
                     c.DampenersOverride = true;
             }
+            SendWatchdogHeartbeat(blocks, "HB_OFF");
         }
 
         private static bool ValidateBlocksForMode(List<MyCubeBlock> blocks, string mode, out string error)
@@ -198,15 +222,30 @@ namespace ClientPlugin
             return true;
         }
 
+        private static bool IsParkTagged(Sandbox.ModAPI.Ingame.IMyTerminalBlock block)
+        {
+            if (block == null) return false;
+            string name = block.CustomName ?? "";
+            string data = block.CustomData ?? "";
+            return name.IndexOf("[AI_PARK]", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   data.IndexOf("[AI_PARK]", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
         private static void PrepareShipForFlight(List<MyCubeBlock> blocks)
         {
-            foreach (var gear in blocks.OfType<SpaceEngineers.Game.ModAPI.Ingame.IMyLandingGear>())
+            var gears = blocks.OfType<SpaceEngineers.Game.ModAPI.Ingame.IMyLandingGear>().ToList();
+            var conns = blocks.OfType<Sandbox.ModAPI.IMyShipConnector>().ToList();
+            bool hasAnyParkTag = gears.Any(IsParkTagged) || conns.Any(IsParkTagged);
+
+            foreach (var gear in gears)
             {
+                if (hasAnyParkTag && !IsParkTagged(gear)) continue;
                 if (gear.AutoLock) gear.AutoLock = false;
                 if (gear.IsLocked) gear.Unlock();
             }
-            foreach (var conn in blocks.OfType<Sandbox.ModAPI.IMyShipConnector>())
+            foreach (var conn in conns)
             {
+                if (hasAnyParkTag && !IsParkTagged(conn)) continue;
                 if (conn.Status == MyShipConnectorStatus.Connected)
                     conn.Disconnect();
             }
@@ -250,7 +289,7 @@ namespace ClientPlugin
             {
                 Vector3D orbStartRadial = Vector3D.Normalize(startPos - planetCenter);
                 double orbStartR = Vector3D.Distance(planetCenter, startPos);
-                double orbitR = Math.Max(planet.MaximumRadius + 3000.0, orbStartR + 5000.0);
+                double orbitR = Math.Max(planet.MaximumRadius + 5000.0, orbStartR + 5000.0);
 
                 // Despegue vertical corto para librar edificios/terreno antes de acelerar
                 double climbClear = Math.Max(150.0, Math.Min(clearanceMeters, 400.0));
@@ -273,10 +312,21 @@ namespace ClientPlugin
                     if (Vector3D.Distance(planetCenter, closestPt) < minSafeR)
                     {
                         Vector3D endRadial = Vector3D.Normalize(endPos - planetCenter);
-                        for (int k = 1; k <= 3; k++)
+                        double arcDot = MathHelper.Clamp(Vector3D.Dot(orbStartRadial, endRadial), -1.0, 1.0);
+                        double totalAngle = Math.Acos(arcDot);
+                        Vector3D rotAxis = Vector3D.Cross(orbStartRadial, endRadial);
+                        if (rotAxis.LengthSquared() < 1e-6)
                         {
-                            double f = k / 4.0;
-                            Vector3D arcDir = Vector3D.Normalize(Vector3D.Lerp(orbStartRadial, endRadial, f));
+                            rotAxis = Vector3D.Cross(orbStartRadial, Math.Abs(orbStartRadial.Y) < 0.9 ? Vector3D.Up : Vector3D.Right);
+                        }
+                        rotAxis = Vector3D.Normalize(rotAxis);
+                        // <= 10 grados por segmento para que la cuerda nunca baje hacia el terreno
+                        int arcSteps = Math.Max(3, (int)Math.Ceiling(totalAngle / (Math.PI / 18.0)));
+                        for (int k = 1; k < arcSteps; k++)
+                        {
+                            double theta = totalAngle * ((double)k / arcSteps);
+                            QuaternionD q = QuaternionD.CreateFromAxisAngle(rotAxis, theta);
+                            Vector3D arcDir = Vector3D.Normalize(Vector3D.Transform(orbStartRadial, q));
                             route.Add(new MyWaypointInfo($"OrbitArc_{k}", planetCenter + arcDir * orbitR));
                         }
                     }
@@ -1048,7 +1098,7 @@ namespace ClientPlugin
             var half = grid.PositionComp.LocalAABB.HalfExtents;
             double shipRadius = Math.Max(2.0, half.Length());
 
-            double clearanceMargin = mode == "LAND" ? 0.15 : (isPrecision ? 0.9 : Math.Max(5.0, shipRadius * 0.35));
+            double clearanceMargin = mode == "GRIND" ? 0.10 : (mode == "LAND" ? 0.15 : (isPrecision ? 0.9 : Math.Max(5.0, shipRadius * 0.35)));
 
             bool hasGrav = grav.LengthSquared() > 0.01;
             double gravMag = grav.Length();
@@ -1137,7 +1187,7 @@ namespace ClientPlugin
                     double desiredDown = Vector3D.Dot(desiredVel, downDir);
                     if (desiredDown > maxDownSpd)
                     {
-                        if (mode == "NAVIGATE" && flightState != null && (DateTime.UtcNow - flightState.LastLidarLogUtc).TotalSeconds >= 2.0)
+                        if ((mode == "NAVIGATE" || mode == "GRIND" || mode == "WELD") && flightState != null && (DateTime.UtcNow - flightState.LastLidarLogUtc).TotalSeconds >= 2.0)
                         {
                             flightState.LastLidarLogUtc = DateTime.UtcNow;
                             Dbg($"[lidar-brake] cause=ground groundDist={groundDist:0.0}m desiredDown={desiredDown:0.0}m/s maxDown={maxDownSpd:0.0}m/s spd={curVel.Length():0.0}m/s");
@@ -1157,7 +1207,7 @@ namespace ClientPlugin
                 double closingDesired = Vector3D.Dot(safeVel, moveDir);
                 if (closingDesired > maxAllowedSpd)
                 {
-                    if (mode == "NAVIGATE" && flightState != null && (DateTime.UtcNow - flightState.LastLidarLogUtc).TotalSeconds >= 2.0)
+                    if ((mode == "NAVIGATE" || mode == "GRIND" || mode == "WELD") && flightState != null && (DateTime.UtcNow - flightState.LastLidarLogUtc).TotalSeconds >= 2.0)
                     {
                         flightState.LastLidarLogUtc = DateTime.UtcNow;
                         var hEnt = minHitId != 0 ? MyEntities.GetEntityById(minHitId) : null;
@@ -1181,7 +1231,16 @@ namespace ClientPlugin
         private void ApplyServoThrust60Hz(MyCubeGrid grid, Sandbox.ModAPI.IMyShipController ctrl, List<MyCubeBlock> blocks, Vector3D desiredVel, Vector3D grav, ref Vector3D integralErr, string orbitWpName = null, double orbitWpDist = 0.0, double orbitTargetSpd = 0.0)
         {
             Vector3D safeDesiredVel = ComputeSafeVelocity60Hz(grid, ctrl, blocks, desiredVel, grav, _activeNativeFlight);
-            safeDesiredVel = ApplyBlockCollisionGuard60Hz(grid, safeDesiredVel, _activeNativeFlight);
+            bool inVerifiedEscape = _activeNativeFlight != null &&
+                                      _activeNativeFlight.AllowEscapeBypass &&
+                                      _activeNativeFlight.RouteQueue != null &&
+                                      _activeNativeFlight.RouteIndex >= 0 &&
+                                      _activeNativeFlight.RouteIndex < _activeNativeFlight.RouteQueue.Count &&
+                                      _activeNativeFlight.RouteQueue[_activeNativeFlight.RouteIndex].Name == "UnstuckHop";
+            if (_activeNativeFlight != null && _activeNativeFlight.AllowEscapeBypass && !inVerifiedEscape)
+                _activeNativeFlight.AllowEscapeBypass = false;
+            if (!inVerifiedEscape)
+                safeDesiredVel = ApplyBlockCollisionGuard60Hz(grid, safeDesiredVel, _activeNativeFlight);
 
             Vector3D curVel = grid.Physics != null ? (Vector3D)grid.Physics.LinearVelocity : Vector3D.Zero;
             Vector3D velError = safeDesiredVel - curVel;
@@ -1203,6 +1262,12 @@ namespace ClientPlugin
 
             foreach (var c in blocks.OfType<Sandbox.ModAPI.IMyShipController>().Where(c => c.IsFunctional))
                 c.DampenersOverride = false;
+
+            if (_activeNativeFlight != null && (DateTime.UtcNow - _activeNativeFlight.LastWatchdogHbUtc).TotalSeconds >= 0.5)
+            {
+                _activeNativeFlight.LastWatchdogHbUtc = DateTime.UtcNow;
+                SendWatchdogHeartbeat(blocks, "HB");
+            }
 
             // 6 ejes ortogonales de la grilla: 0=Fwd, 1=Back, 2=Up, 3=Down, 4=Left, 5=Right
             var wm = grid.WorldMatrix;
@@ -1296,6 +1361,7 @@ namespace ClientPlugin
         private void ProcessNativeAiFlightMonitor()
         {
             if (_activeFlights.Count == 0) return;
+            long savedFlightGridId = _currentFlightGridId;
             var ids = _activeFlights.Keys.ToList();
             for (int i = 0; i < ids.Count; i++)
             {
@@ -1304,6 +1370,7 @@ namespace ClientPlugin
                 _currentFlightGridId = gid;
                 ProcessSingleNativeAiFlightMonitor();
             }
+            _currentFlightGridId = savedFlightGridId;
         }
 
         private void ProcessSingleNativeAiFlightMonitor()
@@ -1349,7 +1416,7 @@ namespace ClientPlugin
             }
 
             // 2. NAVEGACIÓN, PATRULLA, ATERRIZAJE, ACOPLAMIENTO Y TRABAJO (NAVIGATE / PATROL / LAND / DOCK / WELD / GRIND)
-            if (mode == "NAVIGATE" || mode == "PATROL" || mode == "LAND" || mode == "DOCK" || mode == "WELD" || mode == "GRIND")
+            if (mode == "NAVIGATE" || mode == "PATROL" || mode == "LAND" || mode == "DOCK" || mode == "WELD" || mode == "GRIND" || mode == "MINE")
             {
                 var route = _activeNativeFlight.RouteQueue;
                 if (route == null || route.Count == 0)
@@ -1478,6 +1545,7 @@ namespace ClientPlugin
                             (c.Status != MyShipConnectorStatus.Connected || c.OtherConnector?.EntityId == targetConn.EntityId))
                         .Where(c => IsSmallConnector(c) == destIsSmallConn)
                         .OrderByDescending(c => c.Status == MyShipConnectorStatus.Connectable ? 2 : 0)
+                        .ThenByDescending(c => IsParkTagged(c) ? 1 : 0)
                         .ThenByDescending(c => Vector3D.Dot(c.WorldMatrix.Forward, wantConnFwd))
                         .FirstOrDefault();
 
@@ -1521,6 +1589,18 @@ namespace ClientPlugin
                     }
                 }
 
+                // --- Lógica específica de MINE ---
+                if (mode == "MINE")
+                {
+                    var drillProf = ComputeDrillProfile(grid);
+                    if (drillProf.HasDrills)
+                    {
+                        customCurrentFwd = drillProf.DrillForwardWorld;
+                        if (_mission != null && _mission.MineNormal.LengthSquared() > 0.1)
+                            customWantFwd = _mission.MineNormal;
+                    }
+                }
+
                 // --- Lógica específica de WELD / GRIND ---
                 if (mode == "WELD" || mode == "GRIND")
                 {
@@ -1530,19 +1610,31 @@ namespace ClientPlugin
                     bool isFinalWorkWp = _activeNativeFlight.RouteIndex >= route.Count - 1;
 
                     Vector3D toolFwd = ctrl.WorldMatrix.Forward;
+                    Vector3D toolOrigin = shipPos;
                     if (mode == "WELD")
                     {
                         var bestWelder = blocks.OfType<Sandbox.ModAPI.IMyShipWelder>()
                             .Where(w => w.IsFunctional)
                             .OrderBy(w => Vector3D.DistanceSquared(w.WorldMatrix.Translation, aimTarget))
                             .FirstOrDefault();
-                        shipPos = grid.PositionComp.WorldAABB.Center;
+                        shipPos = GetWorkShipComWorld(grid);
                         if (bestWelder != null)
+                        {
                             toolFwd = bestWelder.WorldMatrix.Forward;
+                            toolOrigin = bestWelder.WorldMatrix.Translation + bestWelder.WorldMatrix.Forward * bestWelder.PositionComp.LocalAABB.HalfExtents.Z;
+                        }
+                        var weldTgtGrid = MyEntities.GetEntityById(_activeNativeFlight.WorkTargetGridId) as MyCubeGrid;
+                        bool isSmallWeldTarget = weldTgtGrid != null && weldTgtGrid.GridSizeEnum == VRage.Game.MyCubeSize.Small;
+                        double maxWeldOnDist = isSmallWeldTarget ? 5.0 : 6.5;
+                        double weldCloseOnDist = isSmallWeldTarget ? 1.6 : 2.6;
+                        double minWeldOnDot = isSmallWeldTarget ? 0.50 : 0.40;
                         foreach (var w in blocks.OfType<Sandbox.ModAPI.IMyShipWelder>().Where(w => w.IsFunctional))
                         {
                             Vector3D wHead = w.WorldMatrix.Translation + w.WorldMatrix.Forward * w.PositionComp.LocalAABB.HalfExtents.Z;
-                            w.Enabled = Vector3D.Distance(wHead, aimTarget) <= 6.5;
+                            Vector3D toWeldAim = aimTarget - wHead;
+                            double weldAimDist = toWeldAim.Length();
+                            double weldAimDot = weldAimDist > 0.05 ? Vector3D.Dot(w.WorldMatrix.Forward, toWeldAim / weldAimDist) : 1.0;
+                            w.Enabled = weldAimDist <= weldCloseOnDist || (weldAimDist <= maxWeldOnDist && weldAimDot >= minWeldOnDot);
                         }
                     }
                     else
@@ -1551,13 +1643,24 @@ namespace ClientPlugin
                             .Where(g => g.IsFunctional)
                             .OrderBy(g => Vector3D.DistanceSquared(g.WorldMatrix.Translation, aimTarget))
                             .FirstOrDefault();
-                        shipPos = grid.PositionComp.WorldAABB.Center;
+                        shipPos = GetWorkShipComWorld(grid);
                         if (bestGrinder != null)
+                        {
                             toolFwd = bestGrinder.WorldMatrix.Forward;
+                            toolOrigin = bestGrinder.WorldMatrix.Translation + bestGrinder.WorldMatrix.Forward * bestGrinder.PositionComp.LocalAABB.HalfExtents.Z;
+                        }
+                        var grindTgtGrid = MyEntities.GetEntityById(_activeNativeFlight.WorkTargetGridId) as MyCubeGrid;
+                        bool isSmallGrindTarget = grindTgtGrid != null && grindTgtGrid.GridSizeEnum == VRage.Game.MyCubeSize.Small;
+                        double maxGrindOnDist = isSmallGrindTarget ? 5.0 : 6.0;
+                        double grindCloseOnDist = isSmallGrindTarget ? 1.6 : 2.6;
+                        double minGrindOnDot = isSmallGrindTarget ? 0.50 : 0.40;
                         foreach (var g in blocks.OfType<Sandbox.ModAPI.IMyShipGrinder>().Where(g => g.IsFunctional))
                         {
                             Vector3D gHead = g.WorldMatrix.Translation + g.WorldMatrix.Forward * g.PositionComp.LocalAABB.HalfExtents.Z;
-                            g.Enabled = Vector3D.Distance(gHead, aimTarget) <= 6.0;
+                            Vector3D toGrindAim = aimTarget - gHead;
+                            double grindAimDist = toGrindAim.Length();
+                            double grindAimDot = grindAimDist > 0.05 ? Vector3D.Dot(g.WorldMatrix.Forward, toGrindAim / grindAimDist) : 1.0;
+                            g.Enabled = grindAimDist <= grindCloseOnDist || (grindAimDist <= maxGrindOnDist && grindAimDot >= minGrindOnDot);
                         }
                     }
 
@@ -1577,10 +1680,11 @@ namespace ClientPlugin
                                 if (align > 0.0) maxUpThrust += th.MaxEffectiveThrust * align;
                             }
                             double weightN = massKg * gravMag;
-                            // Reserva >= 15% de sustentación vertical y tope de inclinación dinámico hasta ±45° (cos/sin 45° = 0.707)
-                            double minCos = MathHelper.Clamp((weightN * 1.15) / Math.Max(1.0, maxUpThrust), 0.707, 1.0);
+                            // Reserva >= 15% de sustentación vertical y tope de inclinación de trabajo hasta ±22° (cos 22° = 0.927)
+                            double minCos = MathHelper.Clamp((weightN * 1.15) / Math.Max(1.0, maxUpThrust), 0.927, 1.0);
                             double maxSinTilt = Math.Sqrt(Math.Max(0.0, 1.0 - minCos * minCos));
-                            double safeTilt30 = Math.Min(0.707, maxSinTilt);
+                            if (toAim.LengthSquared() < 2.25) maxSinTilt = 0.0;
+                            double safeTilt30 = Math.Min(0.375, maxSinTilt);
 
                             Vector3D horizDir;
                             if (horizComp.LengthSquared() > 0.001)
@@ -1638,21 +1742,26 @@ namespace ClientPlugin
                 {
                     Vector3D curFwd = customCurrentFwd.Value;
                     Vector3D wantFwd = customWantFwd.Value;
-                    Vector3D rotError = Vector3D.Dot(curFwd, wantFwd) < -0.80
-                        ? (Math.Abs(Vector3D.Dot(wantFwd, planetUp)) >= 0.7 ? ctrl.WorldMatrix.Right : planetUp)
-                        : Vector3D.Cross(curFwd, wantFwd);
-
                     bool isWorkMode = mode == "WELD" || mode == "GRIND";
-                    // Nivelar SOLO el alabeo (roll) usando wantUp perpendicular a wantFwd:
-                    // antes usaba planetUp * 3.0 y anulaba el cabeceo (pitch), impidiendo bajar a 30°/45°.
-                    if (hasGrav && Math.Abs(Vector3D.Dot(wantFwd, planetUp)) < 0.95)
+                    Vector3D rotError;
+                    if (isWorkMode)
                     {
-                        Vector3D wantRight = Vector3D.Cross(wantFwd, planetUp);
-                        if (wantRight.LengthSquared() > 0.001)
+                        rotError = ComputeDecoupledWorkRotError(curFwd, wantFwd, ctrl.WorldMatrix.Up, planetUp, hasGrav);
+                    }
+                    else
+                    {
+                        rotError = Vector3D.Dot(curFwd, wantFwd) < -0.80
+                            ? (Math.Abs(Vector3D.Dot(wantFwd, planetUp)) >= 0.7 ? ctrl.WorldMatrix.Right : planetUp)
+                            : Vector3D.Cross(curFwd, wantFwd);
+                        if (hasGrav && Math.Abs(Vector3D.Dot(wantFwd, planetUp)) < 0.95)
                         {
-                            wantRight.Normalize();
-                            Vector3D wantUp = Vector3D.Cross(wantRight, wantFwd);
-                            rotError += Vector3D.Cross(ctrl.WorldMatrix.Up, wantUp) * (isWorkMode ? 1.8 : 1.2);
+                            Vector3D wantRight = Vector3D.Cross(wantFwd, planetUp);
+                            if (wantRight.LengthSquared() > 0.001)
+                            {
+                                wantRight.Normalize();
+                                Vector3D wantUp = Vector3D.Cross(wantRight, wantFwd);
+                                rotError += Vector3D.Cross(ctrl.WorldMatrix.Up, wantUp) * 1.2;
+                            }
                         }
                     }
 
@@ -1679,11 +1788,11 @@ namespace ClientPlugin
                 bool isWorkOrDock = mode == "DOCK" || mode == "WELD" || mode == "GRIND";
                 bool isLocalAstarNav = mode == "NAVIGATE" && route.Any(w => w.Name == "NavPath");
                 bool isTightPath = isWorkOrDock || isLocalAstarNav;
-                double finalReach = mode == "DOCK" ? 0.08 : ((mode == "WELD" || mode == "GRIND") ? 0.15 : (isLocalAstarNav ? 3.5 : Math.Max(5.0, shipHalfExtent * 0.5)));
+                double finalReach = mode == "DOCK" ? 0.08 : (mode == "GRIND" ? 0.75 : (mode == "WELD" ? 0.15 : (isLocalAstarNav ? 3.5 : Math.Max(5.0, shipHalfExtent * 0.5))));
                 string curWpName = route[_activeNativeFlight.RouteIndex].Name ?? "";
                 bool isNavPathWp = !isFinalWp && curWpName == "NavPath";
                 bool isVerticalOrOrbitalWp = curWpName == "Takeoff" || curWpName == "OrbitExit" || curWpName.StartsWith("OrbitArc_");
-                double passReach  = (isLocalAstarNav || isNavPathWp) ? 3.5 : (isWorkOrDock ? 1.2 : Math.Max(35.0, shipHalfExtent * 2.5));
+                double passReach  = (isLocalAstarNav || isNavPathWp) ? 3.5 : ((mode == "WELD" || mode == "GRIND") ? 2.0 : (isWorkOrDock ? 1.2 : Math.Max(35.0, shipHalfExtent * 2.5)));
                 bool reachedWp = isFinalWp
                     ? (distToWp <= finalReach)
                     : ((isTightPath || isVerticalOrOrbitalWp) ? distToWp <= passReach : horizDist <= passReach);
@@ -1731,12 +1840,32 @@ namespace ClientPlugin
 
                         if (customCurrentFwd.HasValue && customWantFwd.HasValue)
                         {
+                            var alignTgtGrid = MyEntities.GetEntityById(_activeNativeFlight.WorkTargetGridId) as MyCubeGrid;
+                            bool isSmallAlign = mode == "WELD" && alignTgtGrid != null && alignTgtGrid.GridSizeEnum == VRage.Game.MyCubeSize.Small;
+                            var prevFsm = GetWorkFsmState(grid.EntityId);
+                            double enterAlignDot = isSmallAlign ? 0.90 : (mode == "GRIND" ? 0.78 : 0.90);
+                            double minAlignDot = (prevFsm == WorkFsmState.Insert || prevFsm == WorkFsmState.Work)
+                                ? (isSmallAlign ? 0.80 : (mode == "GRIND" ? 0.65 : 0.78))
+                                : enterAlignDot;
                             double alignDot = Vector3D.Dot(customCurrentFwd.Value, customWantFwd.Value);
-                            if (alignDot < 0.84)
+                            double shipAngSpdAlign = grid.Physics != null ? grid.Physics.AngularVelocity.Length() : 0.0;
+                            bool weldAngSettleHold = mode == "WELD"
+                                && prevFsm != WorkFsmState.Insert
+                                && prevFsm != WorkFsmState.Work
+                                && shipAngSpdAlign > 0.15;
+                            if (alignDot < minAlignDot || weldAngSettleHold)
                             {
                                 // Terminar de alinear la proa antes de avanzar recto hacia el bloque (si está trabada rotando, retroceder)
+                                SetWorkFsmState(grid.EntityId, WorkFsmState.Rotate, $"dot={alignDot:0.00}<{minAlignDot:0.00} distWp={distToWp:0.00}m");
                                 if (TryEscapeIfRotationStuck(grid, ctrl, blocks, route, _activeNativeFlight, shipPos, customCurrentFwd.Value, planetUp, alignDot))
                                     return;
+                                if ((mode == "GRIND" || mode == "WELD") && (DateTime.UtcNow - _activeNativeFlight.LastLidarLogUtc).TotalSeconds >= 2.0)
+                                {
+                                    _activeNativeFlight.LastLidarLogUtc = DateTime.UtcNow;
+                                    Vector3D avDbg = grid.Physics != null ? (Vector3D)grid.Physics.AngularVelocity : VRageMath.Vector3D.Zero;
+                                    string alignTag = mode == "GRIND" ? "grind-align" : "weld-align";
+                                    Dbg($"[{alignTag}] hold alignDot={alignDot:0.00}<{minAlignDot:0.00} angSpd={avDbg.Length():0.00} fUp={VRageMath.Vector3D.Dot(customCurrentFwd.Value, planetUp):0.00} wUp={VRageMath.Vector3D.Dot(customWantFwd.Value, planetUp):0.00} ang=({VRageMath.Vector3D.Dot(avDbg, ctrl.WorldMatrix.Right):0.00},{VRageMath.Vector3D.Dot(avDbg, ctrl.WorldMatrix.Up):0.00},{VRageMath.Vector3D.Dot(avDbg, ctrl.WorldMatrix.Forward):0.00}) distWp={distToWp:0.00}m");
+                                }
                                 ApplyServoThrust60Hz(grid, ctrl, blocks, Vector3D.Zero, grav, ref _activeNativeFlight.IntegralVelError);
                                 return;
                             }
@@ -1747,20 +1876,34 @@ namespace ClientPlugin
                             : null;
                         double targetBlockHalf = (workGridObj != null && workGridObj.GridSizeEnum == VRage.Game.MyCubeSize.Large) ? 1.25 : 0.25;
                         double toolReachPad = mode == "GRIND"
-                            ? (grid.GridSizeEnum == VRage.Game.MyCubeSize.Large ? 0.5 : 0.05)
-                            : (grid.GridSizeEnum == VRage.Game.MyCubeSize.Large ? 0.5 : 0.0);
-                        double desiredTipDist = targetBlockHalf + toolReachPad;
-                        if (tipDist > desiredTipDist + 0.10)
+                            ? (grid.GridSizeEnum == VRage.Game.MyCubeSize.Large ? -0.20 : -0.35)
+                            : (grid.GridSizeEnum == VRage.Game.MyCubeSize.Large ? -0.25 : -0.45);
+                        double minTipDist = (workGridObj != null && workGridObj.GridSizeEnum == VRage.Game.MyCubeSize.Large) ? 0.65 : 0.15;
+                        double desiredTipDist = Math.Max(minTipDist, targetBlockHalf + toolReachPad);
+                        var curWorkFsm = GetWorkFsmState(grid.EntityId);
+                        double insertExitMargin = curWorkFsm == WorkFsmState.Work ? 0.25 : 0.10;
+                        if (tipDist > desiredTipDist + insertExitMargin)
                         {
-                            Vector3D insDir = _activeNativeFlight.WorkInsertDir.HasValue && _activeNativeFlight.WorkInsertDir.Value.LengthSquared() > 0.1
-                                ? Vector3D.Normalize(_activeNativeFlight.WorkInsertDir.Value)
-                                : Vector3D.Normalize(aimPt - activeTip);
+                            Vector3D toCenter = aimPt - activeTip;
+                            Vector3D insDir = ((mode == "GRIND" || mode == "WELD") && toCenter.LengthSquared() > 0.0025)
+                                ? Vector3D.Normalize(toCenter)
+                                : (_activeNativeFlight.WorkInsertDir.HasValue && _activeNativeFlight.WorkInsertDir.Value.LengthSquared() > 0.1
+                                    ? Vector3D.Normalize(_activeNativeFlight.WorkInsertDir.Value)
+                                    : (toCenter.LengthSquared() > 0.0025 ? Vector3D.Normalize(toCenter) : ctrl.WorldMatrix.Forward));
+                            SetWorkFsmState(grid.EntityId, WorkFsmState.Insert, $"tipDist={tipDist:0.00}m->{desiredTipDist:0.00}m");
                             double creepSpd = MathHelper.Clamp((tipDist - desiredTipDist) * 0.6, 0.35, 0.9);
                             ApplyServoThrust60Hz(grid, ctrl, blocks, insDir * creepSpd, grav, ref _activeNativeFlight.IntegralVelError);
                             return;
                         }
 
+                        SetWorkFsmState(grid.EntityId, WorkFsmState.Work, $"tipDist={tipDist:0.00}m");
                         // Punta a distancia de trabajo: mantener hover estacionario
+                        if ((mode == "GRIND" || mode == "WELD") && (DateTime.UtcNow - _activeNativeFlight.LastLidarLogUtc).TotalSeconds >= 2.0)
+                        {
+                            _activeNativeFlight.LastLidarLogUtc = DateTime.UtcNow;
+                            string insTag = mode == "GRIND" ? "grind-ins" : "weld-ins";
+                            int tFunc = mode == "GRIND" ? blocks.OfType<Sandbox.ModAPI.IMyShipGrinder>().Count(g => g.IsFunctional) : blocks.OfType<Sandbox.ModAPI.IMyShipWelder>().Count(w => w.IsFunctional); int tOn = mode == "GRIND" ? blocks.OfType<Sandbox.ModAPI.IMyShipGrinder>().Count(g => g.IsFunctional && g.Enabled) : blocks.OfType<Sandbox.ModAPI.IMyShipWelder>().Count(w => w.IsFunctional && w.Enabled); Dbg($"[{insTag}] hover tipDist={tipDist:0.00}m desired={desiredTipDist:0.00}m distWp={distToWp:0.00}m tools={tFunc}(on={tOn}) tgt={(workGridObj?.GridSizeEnum.ToString() ?? "?")}");
+                        }
                         ApplyServoThrust60Hz(grid, ctrl, blocks, Vector3D.Zero, grav, ref _activeNativeFlight.IntegralVelError);
                         return;
                     }
@@ -1785,7 +1928,8 @@ namespace ClientPlugin
 
                 double maxSpd = _activeNativeFlight.MaxCruiseSpeed;
                 if (mode == "DOCK" && isFinalWp) maxSpd = 1.2;
-                else if (mode == "WELD" || mode == "GRIND") maxSpd = isFinalWp ? (distToWp < 6.0 ? 1.5 : 3.5) : (distToWp < 10.0 ? 2.5 : 5.0);
+                else if (mode == "WELD" || mode == "GRIND") maxSpd = isFinalWp ? (distToWp < 6.0 ? 1.5 : 5.0) : (distToWp < 10.0 ? 4.0 : 8.5);
+                else if (mode == "MINE") maxSpd = _activeNativeFlight.MaxCruiseSpeed;
 
                 double targetSpd;
                 if (isFinalWp || isTightPath)
@@ -1820,7 +1964,8 @@ namespace ClientPlugin
                     {
                         if (!_activeNativeFlight.StuckSinceUtc.HasValue)
                             _activeNativeFlight.StuckSinceUtc = DateTime.UtcNow;
-                        else if ((DateTime.UtcNow - _activeNativeFlight.StuckSinceUtc.Value).TotalSeconds > 1.0)
+                        else if ((DateTime.UtcNow - _activeNativeFlight.StuckSinceUtc.Value).TotalSeconds >
+                                 ((route[_activeNativeFlight.RouteIndex].Name == "UnstuckHop" && _activeNativeFlight.AllowEscapeBypass && (DateTime.UtcNow - _activeNativeFlight.LastEscapeBypassUtc).TotalSeconds < 3.5) ? 3.5 : 1.0))
                         {
                             _activeNativeFlight.StuckSinceUtc = null;
                             _activeNativeFlight.IntegralVelError = Vector3D.Zero;
@@ -1835,17 +1980,64 @@ namespace ClientPlugin
                                 else sideDir.Normalize();
                                 var escCams = blocks.OfType<Sandbox.ModAPI.IMyCameraBlock>().Where(c => c.IsWorking).ToList();
                                 Vector3D[] escapeDirs = _activeNativeFlight.UnstuckCount == 1
-                                    ? new[] { -fwdDir, sideDir, -sideDir, planetUp, -planetUp }
-                                    : new[] { sideDir, -sideDir, -fwdDir, -planetUp, planetUp };
+                                    ? new[] { -fwdDir, sideDir, -sideDir, planetUp, -planetUp, fwdDir }
+                                    : new[] { sideDir, -sideDir, planetUp, -planetUp, -fwdDir, fwdDir };
                                 Vector3D bestEscDir = -fwdDir;
                                 double bestEscClear = -1.0;
+                                bool escPassedGuard = false;
                                 for (int ei = 0; ei < escapeDirs.Length; ei++)
                                 {
-                                    Vector3D hitPt = CastLidarRay(grid, escCams, shipPos, escapeDirs[ei], 12.0, out _);
+                                    Vector3D eDir = escapeDirs[ei];
+                                    // Validar primero con la MISMA función que frena la nave (BlockGuard)
+                                    Vector3D guardedVel = ApplyBlockCollisionGuard60Hz(grid, eDir * 1.0, _activeNativeFlight);
+                                    double allowedSpd = Vector3D.Dot(guardedVel, eDir);
+                                    if (allowedSpd < 0.25)
+                                        continue;
+                                    Vector3D hitPt = CastLidarRay(grid, escCams, shipPos, eDir, 12.0, out _);
                                     double dRay = hitPt == Vector3D.Zero ? 12.0 : Vector3D.Distance(shipPos, hitPt);
-                                    if (dRay > bestEscClear) { bestEscClear = dRay; bestEscDir = escapeDirs[ei]; }
-                                    if (ei == 0 && dRay >= 3.0) break;
+                                    if (dRay > bestEscClear)
+                                    {
+                                        bestEscClear = dRay;
+                                        bestEscDir = eDir;
+                                        escPassedGuard = true;
+                                    }
                                     if (dRay >= 10.0) break;
+                                }
+                                if (!escPassedGuard)
+                                {
+                                    // Fallback controlado: retroceder unos metros por el eje con más luz libre real
+                                    Vector3D[] rayDirs = { -ctrl.WorldMatrix.Forward, planetUp, sideDir, -sideDir, -fwdDir };
+                                    Vector3D rayBestDir = -ctrl.WorldMatrix.Forward;
+                                    double rayBestClear = -1.0;
+                                    for (int ri = 0; ri < rayDirs.Length; ri++)
+                                    {
+                                        Vector3D rd = rayDirs[ri];
+                                        if (rd.LengthSquared() < 0.01) continue;
+                                        rd.Normalize();
+                                        Vector3D rHit = CastLidarRay(grid, escCams, shipPos, rd, 12.0, out _);
+                                        double rDist = rHit == Vector3D.Zero ? 12.0 : Vector3D.Distance(shipPos, rHit);
+                                        if (rDist > rayBestClear) { rayBestClear = rDist; rayBestDir = rd; }
+                                        if (ri == 0 && rDist >= 4.0) break;
+                                    }
+                                    if (_activeNativeFlight.UnstuckCount <= 2 && rayBestClear >= 2.5)
+                                    {
+                                        double backDist = MathHelper.Clamp(rayBestClear * 0.5, 2.5, 4.5);
+                                        Vector3D backPos = shipPos + rayBestDir * backDist;
+                                        if (wpName == "UnstuckHop" && route.Count > _activeNativeFlight.RouteIndex + 1)
+                                            route.RemoveAt(_activeNativeFlight.RouteIndex);
+                                        _activeNativeFlight.AllowEscapeBypass = true;
+                                        _activeNativeFlight.LastEscapeBypassUtc = DateTime.UtcNow;
+                                        route.Insert(_activeNativeFlight.RouteIndex, new MyWaypointInfo("UnstuckHop", backPos));
+                                        Dbg($"[Pilot60Hz] BlockGuard frenó los 6 ejes en '{wpName}'; retrocediendo {backDist:0.0} m (luz={rayBestClear:0.0}m) para reintentar (#{_activeNativeFlight.UnstuckCount}).");
+                                        return;
+                                    }
+                                    string blockedLbl = _activeNativeFlight.Label;
+                                    Dbg($"[Pilot60Hz] Sin dirección de escape libre de BlockGuard en '{wpName}' (dist={distToWp:0.00}m, luz={rayBestClear:0.0}m). Abortando sin re-enrutar.");
+                                    _activeNativeFlight = null;
+                                    StopNativeAi(grid);
+                                    _currentMissionGridId = grid.EntityId;
+                                    AbortChainWithExplanation($"Movimiento hacia '{blockedLbl}'", $"La nave está bloqueada en su posición actual por BlockGuard en '{wpName}' (sin escape libre).");
+                                    return;
                                 }
                                 double escDist = MathHelper.Clamp(bestEscClear > 0 ? bestEscClear * 0.5 : 4.0, 3.0, 5.0);
                                 Vector3D escapePos = shipPos + bestEscDir * escDist;
@@ -1878,10 +2070,116 @@ namespace ClientPlugin
                                         return;
                                     }
                                 }
+                                if ((mode == "WELD" || mode == "GRIND") && isFinalWp && _activeNativeFlight.UnstuckCount >= 2)
+                                {
+                                    bool isWeldRoce = mode == "WELD";
+                                    var roceTgt = _activeNativeFlight.WorkTargetGridId != 0
+                                        ? MyEntities.GetEntityById(_activeNativeFlight.WorkTargetGridId) as MyCubeGrid
+                                        : null;
+                                    if (roceTgt != null && _activeNativeFlight.WorkBlockPos.HasValue)
+                                    {
+                                        Vector3I roceCell = roceTgt.WorldToGridInteger(_activeNativeFlight.WorkBlockPos.Value);
+                                        string hardKey = $"{grid.EntityId}:{roceTgt.EntityId}:{roceCell.X},{roceCell.Y},{roceCell.Z}:{(isWeldRoce ? "W" : "G")}";
+                                        _hardCellRetries.TryGetValue(hardKey, out int hr);
+                                        hr++;
+                                        _hardCellRetries[hardKey] = hr;
+                                        if (hr >= 2)
+                                        {
+                                            int skipSec = RegisterUnreachableSkip(roceCell, DateTime.UtcNow, isWeldRoce);
+                                            _progressCell = null;
+                                            _avoidFaceNormal = null;
+                                            _progressRetries = 0;
+                                            _hardCellRetries.Remove(hardKey);
+                                            if (_mission != null)
+                                            {
+                                                if (isWeldRoce) _mission.WeldSingleBlockPos = null;
+                                                else _mission.GrindSingleBlockPos = null;
+                                            }
+                                            Dbg($"[Pilot60Hz] {mode} bloqueado tras {hr} intentos por roce en cell={roceCell}. Omitiendo bloque {skipSec}s.");
+                                            StopNativeAi(grid);
+                                            return;
+                                        }
+                                    }
+                                    if (_activeNativeFlight.WorkInsertDir.HasValue && _activeNativeFlight.WorkInsertDir.Value.LengthSquared() > 0.01)
+                                        _avoidFaceNormal = -Vector3D.Normalize(_activeNativeFlight.WorkInsertDir.Value);
+                                    Dbg($"[Pilot60Hz] {mode} bloqueado por obstáculo tras roce #{_activeNativeFlight.UnstuckCount} en '{wpName}': forzando replanificación por otra cara.");
+                                    StopNativeAi(grid);
+                                    return;
+                                }
                                 if (wpName == "UnstuckHop" && route.Count > _activeNativeFlight.RouteIndex + 1)
                                     route.RemoveAt(_activeNativeFlight.RouteIndex);
                                 route.Insert(_activeNativeFlight.RouteIndex, new MyWaypointInfo("UnstuckHop", escapePos));
                                 Dbg($"[Pilot60Hz] Roce detectado (#{_activeNativeFlight.UnstuckCount}, wp='{wpName}', dist={distToWp:0.00}m, vel={realSpd:0.00}m/s): escapando {escDist:0.0} m (libre={bestEscClear:0.0}m).");
+                                return;
+                            }
+
+                            if (mode == "DOCK")
+                            {
+                                var stuckTargetGrid = MyEntities.GetEntityById(_activeNativeFlight.TargetGridId) as MyCubeGrid;
+                                if (stuckTargetGrid != null)
+                                {
+                                    var stuckShipCenter = grid.PositionComp.WorldAABB.Center;
+                                    var stuckOwnConns = blocks.OfType<Sandbox.ModAPI.IMyShipConnector>()
+                                        .Where(c => c.IsFunctional && c.Status != MyShipConnectorStatus.Connected)
+                                        .ToList();
+                                    bool stuckHasSmall = stuckOwnConns.Any(IsSmallConnector);
+                                    bool stuckHasStd = stuckOwnConns.Any(c => !IsSmallConnector(c));
+                                    var stuckGroup = MyCubeGridGroups.Static?.Mechanical?.GetGroup(stuckTargetGrid);
+                                    var stuckGrids = stuckGroup != null
+                                        ? stuckGroup.Nodes.Select(n => n.NodeData).Where(g => g != null && g.EntityId != grid.EntityId)
+                                        : new[] { stuckTargetGrid };
+                                    if (_activeNativeFlight.TargetConnectorId != 0)
+                                        _activeNativeFlight.TriedDockConnectorIds.Add(_activeNativeFlight.TargetConnectorId);
+                                    var stuckAltConn = _activeNativeFlight.DockRerouteCount >= 3 ? null : stuckGrids
+                                        .SelectMany(g => g.GetFatBlocks<MyCubeBlock>().OfType<Sandbox.ModAPI.IMyShipConnector>())
+                                        .Where(c => c.IsFunctional && !_activeNativeFlight.TriedDockConnectorIds.Contains(c.EntityId) &&
+                                                    c.Status != MyShipConnectorStatus.Connected &&
+                                                    !(c.Status == MyShipConnectorStatus.Connectable && c.OtherConnector != null && c.OtherConnector.CubeGrid?.EntityId != grid.EntityId) &&
+                                                    (IsSmallConnector(c) ? stuckHasSmall : stuckHasStd) &&
+                                                    !_activeFlights.Values.Any(f => f.GridId != grid.EntityId && f.Mode == "DOCK" && f.TargetConnectorId == c.EntityId))
+                                        .OrderBy(c => Vector3D.DistanceSquared(c.WorldMatrix.Translation, stuckShipCenter))
+                                        .FirstOrDefault();
+                                    if (stuckAltConn != null)
+                                    {
+                                        if (!stuckAltConn.Enabled) stuckAltConn.Enabled = true;
+                                        Vector3D altFace = GetConnectorTipPosition(stuckAltConn);
+                                        Vector3D altFwd = stuckAltConn.WorldMatrix.Forward;
+                                        double shipRad = grid.PositionComp.LocalAABB.HalfExtents.Length();
+                                        Vector3D altEntry = altFace + altFwd * Math.Max(shipRad + 6.0, shipRad * 1.4 + 4.0);
+                                        string altLabel = string.IsNullOrWhiteSpace(stuckAltConn.CustomName) ? stuckAltConn.CubeGrid.DisplayName : stuckAltConn.CustomName;
+                                        _activeNativeFlight.TargetGridId = stuckAltConn.CubeGrid.EntityId;
+                                        _activeNativeFlight.TargetConnectorId = stuckAltConn.EntityId;
+                                        _activeNativeFlight.TriedDockConnectorIds.Add(stuckAltConn.EntityId);
+                                        _activeNativeFlight.DockRerouteCount++;
+                                        _activeNativeFlight.Label = altLabel;
+                                        _activeNativeFlight.AuthorizedContactPos = altFace;
+                                        _activeNativeFlight.FinalTargetPos = altFace;
+                                        _activeNativeFlight.UnstuckCount = 0;
+                                        _activeNativeFlight.StuckSinceUtc = null;
+                                        route.Clear();
+                                        double altEntryDist = Vector3D.Distance(stuckShipCenter, altEntry);
+                                        if (altEntryDist <= 120.0 && TryPlanLocalPath3D(grid, altEntry, "DockEntry", out var altWps, out string altReason, maxGoalRadius: 3) && altWps != null && altWps.Count > 0)
+                                        {
+                                            route.AddRange(altWps);
+                                            _activeNativeFlight.MaxCruiseSpeed = 3.5f;
+                                            Dbg($"[DOCK] Atascado en '{wpName}' (dist={distToWp:0.00}m); redirigiendo a '{altLabel}' ({altReason}).");
+                                        }
+                                        else
+                                        {
+                                            route.Add(new MyWaypointInfo("DockEntry", altEntry));
+                                            _activeNativeFlight.MaxCruiseSpeed = 6f;
+                                            Dbg($"[DOCK] Atascado en '{wpName}' (dist={distToWp:0.00}m); redirigiendo a '{altLabel}' (directo).");
+                                        }
+                                        route.Add(new MyWaypointInfo(altLabel, altFace));
+                                        _activeNativeFlight.RouteIndex = 0;
+                                        return;
+                                    }
+                                }
+                                string stuckDockLbl = _activeNativeFlight.Label;
+                                _activeNativeFlight = null;
+                                StopNativeAi(grid);
+                                _currentMissionGridId = grid.EntityId;
+                                AbortChainWithExplanation($"Acoplamiento con '{stuckDockLbl}'", $"Atascado en '{wpName}' (dist={distToWp:0.00}m) y no hay otro conector libre compatible.");
                                 return;
                             }
 
